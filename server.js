@@ -22,20 +22,47 @@ const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const cron = require('node-cron');
 const { Pool } = require('pg');
+const { HockeyAuthSecurity } = require('./hockey-auth-security');
+const { HockeyAdminMfa } = require('./hockey-admin-mfa');
+const { HockeyAdminPassword, validNewPassword } = require('./hockey-admin-password');
 const app = express();
+// SECURITY-HARDENING-2026-10-31: persistent per-IP lockouts and role credential rotation.
+const authSecurity = new HockeyAuthSecurity();
 const PORT = process.env.PORT || 3000;
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Database setup
-const HAS_DB = !!process.env.DATABASE_URL;
+// Database setup: Render/Neon remains supported, and local Pi containers
+// authenticate using a root-readable Docker secret rather than an exposed URL.
+function readSecretOrEnv(envName, fileName) {
+    const filePath = String(process.env[fileName] || '').trim();
+    if (filePath) {
+        const value = fs.readFileSync(filePath, 'utf8').trim();
+        if (!value) throw new Error(`Empty secret file for ${envName}`);
+        return value;
+    }
+    return String(process.env[envName] || '').trim();
+}
 
-// IMPORTANT: Render (and many hosts) will NOT have Postgres listening on localhost.
-// If DATABASE_URL is not set, we run in "file mode" and skip all DB calls.
-const pool = HAS_DB ? new Pool({
+const LOCAL_PG_HOST = String(process.env.DB_HOST || '').trim();
+const HAS_DB = Boolean(LOCAL_PG_HOST || process.env.DATABASE_URL);
+if (LOCAL_PG_HOST && (!process.env.DB_USER || !process.env.DB_NAME || !process.env.DB_PASSWORD_FILE)) {
+    throw new Error('Local PostgreSQL configuration incomplete: DB_HOST, DB_USER, DB_NAME and DB_PASSWORD_FILE are required');
+}
+const pgConnection = LOCAL_PG_HOST ? {
+    host: LOCAL_PG_HOST,
+    port: Number(process.env.DB_PORT || 5432),
+    database: process.env.DB_NAME,
+    user: process.env.DB_USER,
+    password: readSecretOrEnv('DB_PASSWORD', 'DB_PASSWORD_FILE'),
+    ssl: false // Docker private network: no TLS termination inside the host
+} : {
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false },
+    ssl: { rejectUnauthorized: false }
+};
+const pool = HAS_DB ? new Pool({
+    ...pgConnection,
     max: Number(process.env.PGPOOL_MAX || 5),
     min: 0,
     idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 10000),
@@ -173,12 +200,44 @@ app.use(cors({ origin(origin, callback) {
 }}));
 // Never cache sensitive API responses or administrative pages.
 app.use((req, res, next) => {
-    if (req.path.startsWith('/api/admin/') || req.path === '/admin' || req.path.endsWith('/admin.html')) {
+    if (req.path.startsWith('/api/admin/') || req.path.startsWith('/api/goalies/') ||
+        req.path.startsWith('/api/collector/') || req.path === '/admin' || req.path.endsWith('/admin.html') ||
+        req.path === '/goalies' || req.path === '/payment') {
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Pragma', 'no-cache');
     }
     next();
 });
+// CSRF protection for cookie-authenticated administrator requests.
+app.use('/api/admin', (req, res, next) => {
+    const method = String(req.method || '').toUpperCase();
+    if (['GET', 'HEAD', 'OPTIONS'].includes(method)) return next();
+
+    const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (fetchSite === 'cross-site' || fetchSite === 'same-site') {
+        return res.status(403).json({ error: 'Cross-origin administrator request denied.' });
+    }
+
+    const origin = req.headers.origin;
+    if (origin) {
+        try {
+            const expectedHost = String(req.headers.host || '').toLowerCase();
+            const supplied = new URL(origin);
+            const originHost = supplied.host.toLowerCase();
+
+            if (supplied.protocol !== 'https:' || originHost !== expectedHost) {
+                return res.status(403).json({ error: 'Administrator request origin denied.' });
+            }
+        } catch (_) {
+            return res.status(403).json({ error: 'Invalid administrator request origin.' });
+        }
+    } else if (fetchSite !== 'same-origin') {
+        return res.status(403).json({ error: 'Administrator request origin required.' });
+    }
+
+    next();
+});
+
 app.use(express.json({ limit: '12mb' }));
 app.use(express.urlencoded({ extended: true, limit: '12mb' }));
 app.use(express.static('public', { dotfiles: 'deny', index: false }));
@@ -238,11 +297,18 @@ async function schedulerCatchupMiddleware(req, res, next) {
     }
 
     try {
-        await runSchedulerTick();
-        if (!isLightweightHealthRoute(req)) {
-            maybeRunRequestSelfHeal(req);
-            maybeSnapshotOnRequest(req);
-        }
+        await withPortalStateLock(async () => {
+            if (portalShuttingDown) return;
+
+            await runSchedulerTickLocked();
+            await saveQueue;
+
+            if (!isLightweightHealthRoute(req)) {
+                await maybeRunRequestSelfHeal(req);
+                await saveQueue;
+                maybeSnapshotOnRequest(req);
+            }
+        });
     } catch (err) {
         console.error('Request scheduler catch-up error:', err);
     }
@@ -252,6 +318,69 @@ async function schedulerCatchupMiddleware(req, res, next) {
 
 app.use(durableMutationGuardMiddleware);
 app.use(schedulerCatchupMiddleware);
+
+// BEGIN SHARED PORTAL STATE QUEUE
+
+let portalStateQueue = Promise.resolve();
+let portalShuttingDown = false;
+
+async function withPortalStateLock(work) {
+    const previous = portalStateQueue;
+    let release;
+
+    portalStateQueue = new Promise(resolve => {
+        release = resolve;
+    });
+
+    await previous;
+
+    try {
+        // Allow pending persistence from earlier operations
+        // to finish before another state mutation begins.
+        await saveQueue;
+
+        return await work();
+
+    } finally {
+        try {
+            await saveQueue;
+        } finally {
+            release();
+        }
+    }
+}
+
+function registerPortalRoute(method, path, ...handlers) {
+    const handler = handlers.pop();
+
+    if (typeof handler !== 'function') {
+        throw new Error('Invalid portal route handler');
+    }
+
+    app[method](path, ...handlers, async (req, res, next) => {
+        try {
+            await withPortalStateLock(async () => {
+                // Do not execute an abandoned queued request.
+                if (res.destroyed || res.writableEnded) return;
+
+                if (portalShuttingDown) {
+                    return res.status(503).json({
+                        error: 'Portal is shutting down. Please retry shortly.'
+                    });
+                }
+
+                // Hold the lock until the handler finishes,
+                // even if the client disconnects meanwhile.
+                return await handler(req, res, next);
+            });
+        } catch (err) {
+            next(err);
+        }
+    });
+}
+
+// END SHARED PORTAL STATE QUEUE
+
 
 // --- DATA STORE ---
 // Single-source portal defaults. Same codebase can run Friday, Sunday, or any other game
@@ -320,19 +449,38 @@ let remainingSkaterSpots = skaterCapacity;
 let players = []; 
 let waitlist = [];
 let cancelledRegistrations = [];
-const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || '').trim();
-const ADMIN_TOKEN_SECRET = String(process.env.ADMIN_TOKEN_SECRET || '').trim() || crypto.randomBytes(48).toString('hex');
-if (!String(process.env.ADMIN_TOKEN_SECRET || '').trim()) {
+const ADMIN_PASSWORD = readSecretOrEnv('ADMIN_PASSWORD', 'ADMIN_PASSWORD_FILE');
+const configuredAdminTokenSecret = readSecretOrEnv('ADMIN_TOKEN_SECRET', 'ADMIN_TOKEN_SECRET_FILE');
+const ADMIN_TOKEN_SECRET = configuredAdminTokenSecret || crypto.randomBytes(48).toString('hex');
+if (!configuredAdminTokenSecret) {
     console.warn('ADMIN_TOKEN_SECRET is not configured. Using an ephemeral secret for this server process.');
 }
-const ADMIN_REMEMBER_TOKEN_TTL_DAYS = Number(process.env.ADMIN_TOKEN_TTL_DAYS || 30);
+const ADMIN_REMEMBER_TOKEN_TTL_DAYS = 1; // hardening: max 24h for remember-me sessions
 const ADMIN_SESSION_TOKEN_TTL_HOURS = Number(process.env.ADMIN_SESSION_HOURS || 12);
-const ADMIN_SESSION_FILE = './admin-sessions.json';
+const ADMIN_SESSION_FILE = process.env.ADMIN_SESSION_FILE || './admin-sessions.json';
+const adminMfa = new HockeyAdminMfa();
+const adminPassword = new HockeyAdminPassword(ADMIN_PASSWORD);
 
 // Game details - FRIDAY HOCKEY
 let gameLocation = PORTAL_DEFAULTS.gameLocation;
 let gameTime = PORTAL_DEFAULTS.gameTime;
 let gameDate = "";
+
+// Upcoming Game Presets
+let upcomingGamePresetState = {
+    regular: null,
+    active: null,
+    presets: []
+};
+
+function cloneUpcomingGamePresetState(value) {
+    if (!value || typeof value !== 'object' ||
+        !Array.isArray(value.presets)) {
+        return { regular: null, active: null, presets: [] };
+    }
+    return JSON.parse(JSON.stringify(value));
+}
+
 
 // ---- Game-day helpers (dynamic Friday/Sunday etc.) ----
 
@@ -418,6 +566,53 @@ function parseGameTimeString(gameTimeStr) {
     return parseGameTimeStringLoose(PORTAL_DEFAULTS.gameTime);
 }
 
+
+function getLeagueDayName() {
+    const regular = getRegularPresetSettings();
+
+    return parseGameTimeStringLoose(regular.gameTime)?.dayName ||
+        getGameDayName();
+}
+
+function getCurrentLeagueSlotDate() {
+    return upcomingGamePresetState.active?.slotDate || gameDate;
+}
+
+function presetLocalMinuteKey(value) {
+    if (
+        typeof value !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)
+    ) return NaN;
+
+    return Number(value.replace(/\D/g, ''));
+}
+
+function getCurrentPresetCycleUnlockAt(etNow) {
+    if (!signupLockSchedule?.enabled) return null;
+
+    if (upcomingGamePresetState.exactCycle) {
+        return signupLockEndAt || null;
+    }
+
+    const key = getPresetResetUnlockKey(
+        getCurrentRosterGameDate(),
+        getCurrentRosterGameTime(),
+        signupLockSchedule,
+        etNow
+    );
+
+    if (!Number.isFinite(key)) return null;
+
+    const value = String(key);
+
+    return value.slice(0,4) + '-' +
+        value.slice(4,6) + '-' +
+        value.slice(6,8) + 'T' +
+        value.slice(8,10) + ':' +
+        value.slice(10,12);
+}
+
+
 function getGameDayName() {
     return parseGameTimeString(gameTime).dayName;
 }
@@ -440,7 +635,7 @@ let weeklyDefaultSignupCodes = {
     saturday: DEFAULT_SIGNUP_CODE
 };
 
-function getDynamicSignupCode(dayName = getGameDayName()) {
+function getDynamicSignupCode(dayName = getLeagueDayName()) {
     const custom = String(customSignupCode || '').trim();
 
     // Temporary override takes priority.
@@ -558,19 +753,18 @@ let resetWeekSchedule = {
 let scheduleMode = 'auto';
 
 function hasConfiguredAdminPassword() {
-    return !!ADMIN_PASSWORD;
+    return adminPassword.isConfigured();
 }
 
 function isValidAdminPassword(password) {
-    if (!hasConfiguredAdminPassword() || typeof password !== 'string') return false;
-    const supplied = Buffer.from(password.trim(), 'utf8');
-    const expected = Buffer.from(ADMIN_PASSWORD, 'utf8');
-    return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+    return adminPassword.verify(password);
 }
 
 let adminSessionState = {
     revokedJtis: {},
     logoutAllAfter: 0,
+    persistentDevices: {},
+    persistentEnrollment: null,
     audit: []
 };
 
@@ -578,23 +772,46 @@ function loadAdminSessionState() {
     try {
         if (!fs.existsSync(ADMIN_SESSION_FILE)) return;
         const raw = JSON.parse(fs.readFileSync(ADMIN_SESSION_FILE, 'utf8'));
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new Error('Invalid administrator session-state format');
+        }
         if (raw && typeof raw === 'object') {
             adminSessionState = {
                 revokedJtis: raw.revokedJtis || {},
                 logoutAllAfter: Number(raw.logoutAllAfter || 0),
+                persistentDevices: raw.persistentDevices && typeof raw.persistentDevices === 'object' && !Array.isArray(raw.persistentDevices) ? raw.persistentDevices : {},
+                persistentEnrollment: raw.persistentEnrollment || null,
                 audit: Array.isArray(raw.audit) ? raw.audit.slice(-200) : []
             };
         }
     } catch (err) {
         console.error('Error loading admin session state:', err.message);
+        throw err;
     }
 }
 
 function saveAdminSessionState() {
+    const temporaryFile = ADMIN_SESSION_FILE + '.tmp';
+    let fd;
+
     try {
-        fs.writeFileSync(ADMIN_SESSION_FILE, JSON.stringify(adminSessionState, null, 2));
+        fd = fs.openSync(temporaryFile, 'w', 0o600);
+        fs.writeFileSync(fd, JSON.stringify(adminSessionState, null, 2));
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = undefined;
+
+        fs.renameSync(temporaryFile, ADMIN_SESSION_FILE);
+        return true;
     } catch (err) {
         console.error('Error saving admin session state:', err.message);
+
+        if (fd !== undefined) {
+            try { fs.closeSync(fd); } catch (_) {}
+        }
+
+        try { fs.unlinkSync(temporaryFile); } catch (_) {}
+        return false;
     }
 }
 
@@ -604,6 +821,163 @@ function pruneAdminSessionState() {
         if (!exp || Number(exp) < nowSec) delete adminSessionState.revokedJtis[jti];
     }
     adminSessionState.audit = (adminSessionState.audit || []).slice(-200);
+}
+
+function appendAdminCookie(res, cookie) {
+    const existing = res.getHeader('Set-Cookie');
+    const cookies = existing
+        ? (Array.isArray(existing) ? existing : [existing])
+        : [];
+    res.setHeader('Set-Cookie', [...cookies, cookie]);
+}
+
+const PERSISTENT_ADMIN_COOKIE = '__Host-hockey_admin_persistent';
+
+function getPersistentAdminCookie(req) {
+    const raw = String(req.headers.cookie || '');
+    const prefix = PERSISTENT_ADMIN_COOKIE + '=';
+    const part = raw.split(';').map(v => v.trim())
+        .find(v => v.startsWith(prefix));
+    return part ? part.slice(prefix.length) : '';
+}
+
+function isValidPersistentAdminSession(req) {
+    const token = getPersistentAdminCookie(req);
+    if (!/^[0-9a-f]{64}$/.test(token)) return false;
+
+    const digest = crypto.createHash('sha256')
+        .update(token).digest('hex');
+
+    const record = adminSessionState.persistentDevices?.[digest];
+    if (!record || typeof record !== 'object') return false;
+
+    if (Number(record.passwordVersion) !== adminPassword.version)
+        return false;
+
+    if (record.revoked === true) return false;
+
+    const persistentLifetimeMs = 400 * 24 * 60 * 60 * 1000;
+    const createdAt = Number(record.createdAt);
+    const renewedAt = Number(record.renewedAt ?? record.createdAt);
+    const now = Date.now();
+
+    if (!Number.isFinite(createdAt) ||
+        createdAt <= 0 ||
+        createdAt > now ||
+        !Number.isFinite(renewedAt) ||
+        renewedAt < createdAt ||
+        renewedAt > now ||
+        now - renewedAt >= persistentLifetimeMs) {
+        return false;
+    }
+
+    const expectedUa = crypto.createHash('sha256')
+        .update(String(req.headers['user-agent'] || ''))
+        .digest('hex');
+
+    if (record.uaHash !== expectedUa) return false;
+
+    return true;
+}
+
+function issuePersistentAdminSession(req, res) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const digest = crypto.createHash('sha256').update(token).digest('hex');
+    const uaHash = crypto.createHash('sha256')
+        .update(String(req.headers['user-agent'] || '')).digest('hex');
+
+    adminSessionState.persistentDevices ||= {};
+    adminSessionState.persistentDevices[digest] = {
+        passwordVersion: adminPassword.version,
+        uaHash,
+        createdAt: Date.now(),
+        renewedAt: Date.now(),
+        revoked: false
+    };
+
+    if (!saveAdminSessionState()) {
+        delete adminSessionState.persistentDevices[digest];
+        return false;
+    }
+
+    appendAdminCookie(res,
+        `${PERSISTENT_ADMIN_COOKIE}=${token}; Path=/; Max-Age=34560000; HttpOnly; Secure; SameSite=Strict`
+    );
+    return true;
+}
+
+function revokePersistentAdminSession(req, res) {
+    const token = getPersistentAdminCookie(req);
+
+    if (/^[0-9a-f]{64}$/.test(token)) {
+        const digest = crypto.createHash('sha256')
+            .update(token).digest('hex');
+
+        if (adminSessionState.persistentDevices?.[digest]) {
+            const record = adminSessionState.persistentDevices[digest];
+            delete adminSessionState.persistentDevices[digest];
+
+            if (!saveAdminSessionState()) {
+                adminSessionState.persistentDevices[digest] = record;
+                return false;
+            }
+        }
+    }
+
+    appendAdminCookie(res,
+        `${PERSISTENT_ADMIN_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`
+    );
+    return true;
+}
+
+function validatePersistentEnrollment(code) {
+    const enrollment = adminSessionState.persistentEnrollment;
+    if (!enrollment || typeof enrollment !== 'object') return false;
+
+    if (!Number.isFinite(Number(enrollment.expiresAt)) ||
+        Date.now() >= Number(enrollment.expiresAt)) return false;
+
+    if (Number(enrollment.passwordVersion) !== adminPassword.version)
+        return false;
+
+    const supplied = String(code || '').trim();
+    if (!/^[0-9a-f]{32}$/.test(supplied)) return false;
+
+    const digest = crypto.createHash('sha256')
+        .update(supplied).digest('hex');
+
+    const expected = String(enrollment.codeHash || '');
+    if (!/^[0-9a-f]{64}$/.test(expected)) return false;
+
+    return crypto.timingSafeEqual(
+        Buffer.from(digest, 'hex'),
+        Buffer.from(expected, 'hex')
+    );
+}
+
+function createPersistentEnrollment() {
+    const code = crypto.randomBytes(16).toString('hex');
+
+    adminSessionState.persistentEnrollment = {
+        codeHash: crypto.createHash('sha256')
+            .update(code).digest('hex'),
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        passwordVersion: adminPassword.version
+    };
+
+    saveAdminSessionState();
+
+    return {
+        code,
+        expiresAt: new Date(
+            adminSessionState.persistentEnrollment.expiresAt
+        ).toISOString()
+    };
+}
+
+function consumePersistentEnrollment() {
+    adminSessionState.persistentEnrollment = null;
+    saveAdminSessionState();
 }
 
 function getClientIp(req) {
@@ -643,8 +1017,15 @@ function createAdminSessionToken(rememberMe = true) {
     const jti = crypto.randomUUID();
     const remember = !!rememberMe;
     const expiresIn = remember ? `${ADMIN_REMEMBER_TOKEN_TTL_DAYS}d` : `${ADMIN_SESSION_TOKEN_TTL_HOURS}h`;
+    // New logins must remain valid even if issued during the same
+    // second as a global logout or MFA security change.
+    const issuedAt = Math.max(
+        Math.floor(Date.now() / 1000),
+        Number(adminSessionState.logoutAllAfter || 0) + 1
+    );
+
     return jwt.sign(
-        { role: 'admin', jti, remember },
+        { role: 'admin', jti, remember, pwv: adminPassword.version, iat: issuedAt },
         ADMIN_TOKEN_SECRET,
         { expiresIn }
     );
@@ -659,33 +1040,60 @@ function getAdminAuthToken(req) {
     return (
         req.headers['x-admin-auth'] ||
         req.headers['x-admin-token'] ||
-        req.headers['x-admin-password'] ||
         bearerToken ||
-        (req.body && (req.body.sessionToken || req.body.password)) ||
-        (req.query && (req.query.sessionToken || req.query.password)) ||
+        (req.body && req.body.sessionToken) ||
         ''
     );
 }
 
 function isValidAdminSession(token) {
     const decoded = decodeAdminSession(token);
-    if (!decoded) return false;
+    if (!decoded || Number(decoded.pwv || 0) !== adminPassword.version) return false;
+    if (!decoded || !decoded.iat || (Date.now() / 1000 - decoded.iat) > 24 * 3600) return false;
     if (decoded.jti && adminSessionState.revokedJtis && adminSessionState.revokedJtis[decoded.jti]) return false;
-    if (adminSessionState.logoutAllAfter && decoded.iat && decoded.iat < Number(adminSessionState.logoutAllAfter)) return false;
+    if (adminSessionState.logoutAllAfter && decoded.iat && decoded.iat <= Number(adminSessionState.logoutAllAfter)) return false;
     return true;
 }
 
 function isAuthorizedAdminRequest(req) {
-    const token = getAdminAuthToken(req);
-    if (isValidAdminSession(token)) return true;
-    return isValidAdminPassword(token);
+    return isValidAdminSession(getAdminAuthToken(req)) ||
+        isValidPersistentAdminSession(req);
+}
+
+function renewPersistentAdminCookie(req, res) {
+    if (!isValidPersistentAdminSession(req)) return false;
+
+    const token = getPersistentAdminCookie(req);
+    const digest = crypto.createHash('sha256').update(token).digest('hex');
+    const record = adminSessionState.persistentDevices?.[digest];
+
+    if (!record) return false;
+
+    const previousRenewedAt = record.renewedAt;
+    record.renewedAt = Date.now();
+
+    if (!saveAdminSessionState()) {
+        if (previousRenewedAt === undefined) {
+            delete record.renewedAt;
+        } else {
+            record.renewedAt = previousRenewedAt;
+        }
+        return false;
+    }
+
+    appendAdminCookie(res,
+        `${PERSISTENT_ADMIN_COOKIE}=${token}; Path=/; Max-Age=34560000; HttpOnly; Secure; SameSite=Strict`
+    );
+    return true;
 }
 
 // Store admin sessions
 let adminSessions = {};
 loadAdminSessionState();
 pruneAdminSessionState();
-saveAdminSessionState();
+if (!saveAdminSessionState()) {
+    throw new Error('Could not persist administrator session state during startup');
+}
 
 // Weekly reset tracking
 let lastResetWeek = null;
@@ -724,20 +1132,21 @@ function getCurrentRosterGameDate() {
 }
 
 function normalizeCancellationCutoffHours(value, fallback = 3) {
-    if (value === undefined || value === null || value === '') return fallback;
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed)) return fallback;
-    return Math.max(0, Math.min(72, Math.round(parsed * 100) / 100));
+    return 5;
 }
 let cancellationCutoffHours = normalizeCancellationCutoffHours(PORTAL_DEFAULTS.cancellationCutoffHours, 3);
 function formatCancellationCutoffHours(value = cancellationCutoffHours) {
     const hours = normalizeCancellationCutoffHours(value, 3);
     return Number.isInteger(hours) ? String(hours) : String(hours).replace(/\.0+$/, '');
 }
-function buildDefaultNoShowPolicyText(hours = cancellationCutoffHours) {
-    const h = formatCancellationCutoffHours(hours);
-    const hourWord = Number(h) === 1 ? 'hour' : 'hours';
-    return `Cancel anytime. Last-minute cancellations must be made at least ${h} ${hourWord} before game time to give waitlisted players a chance to play. After the ${h}-${hourWord} deadline, the spot is your responsibility. No-show owes.`;
+function buildDefaultNoShowPolicyText() {
+    return 'Players may cancel before the posted cancellation deadline. When automatic roster release is enabled, the deadline is the scheduled roster release. After the deadline, the spot is your responsibility. Online cancellation will no longer be available. No-show owes.';
+}
+
+function isLegacyDefaultCancellationPolicy(value) {
+    return /^Cancel anytime\. Last-minute cancellations must be made at least \d+(?:\.\d+)? hours? before game time to give waitlisted players a chance to play\. After the \d+(?:\.\d+)?-hours? deadline, the spot is your responsibility\. No-show owes\.$/i.test(
+        String(value || '').trim()
+    );
 }
 let maxGoalies = Number.isFinite(PORTAL_DEFAULTS.maxGoalies) ? Math.max(0, Math.floor(PORTAL_DEFAULTS.maxGoalies)) : 2;
 let DEFAULT_NO_SHOW_POLICY_TEXT = buildDefaultNoShowPolicyText();
@@ -773,6 +1182,18 @@ function syncNoShowPolicyWithRules() {
     DEFAULT_NO_SHOW_POLICY_TEXT = buildDefaultNoShowPolicyText();
     NO_SHOW_POLICY_TEXT = String(NO_SHOW_POLICY_TEXT || DEFAULT_NO_SHOW_POLICY_TEXT).trim() || DEFAULT_NO_SHOW_POLICY_TEXT;
     GAME_RULES = normalizeGameRules(GAME_RULES);
+    if (isLegacyDefaultCancellationPolicy(
+        NO_SHOW_POLICY_TEXT
+    )) {
+        NO_SHOW_POLICY_TEXT = DEFAULT_NO_SHOW_POLICY_TEXT;
+    }
+
+    GAME_RULES = GAME_RULES.map(rule =>
+        isLegacyDefaultCancellationPolicy(rule)
+            ? DEFAULT_NO_SHOW_POLICY_TEXT
+            : rule
+    );
+
     const idx = GAME_RULES.findIndex(rule => /no[- ]?show owes/i.test(rule) || /last[- ]?minute cancellations/i.test(rule));
     if (idx >= 0) {
         GAME_RULES[idx] = NO_SHOW_POLICY_TEXT;
@@ -1005,14 +1426,14 @@ function normalizeRegularGoaliesByDayMap(input = undefined) {
     });
 }
 
-function getProtectedPlayersForDay(dayName = getGameDayName()) {
+function getProtectedPlayersForDay(dayName = getLeagueDayName()) {
     const dayKey = String(dayName || '').trim().toLowerCase();
     const everydayPlayers = Array.isArray(protectedPlayersByDay.everyday) ? protectedPlayersByDay.everyday : [];
     const dayPlayers = Array.isArray(protectedPlayersByDay[dayKey]) ? protectedPlayersByDay[dayKey] : [];
     return [...everydayPlayers, ...dayPlayers].filter(player => !isLegacyPhanLyPlayer(player));
 }
 
-function getRegularGoaliesForDay(dayName = getGameDayName()) {
+function getRegularGoaliesForDay(dayName = getLeagueDayName()) {
     const dayKey = String(dayName || '').trim().toLowerCase();
     const everydayGoalies = Array.isArray(regularGoaliesByDay.everyday) ? regularGoaliesByDay.everyday : [];
     const dayGoalies = Array.isArray(regularGoaliesByDay[dayKey]) ? regularGoaliesByDay[dayKey] : [];
@@ -1081,7 +1502,7 @@ function normalizeRegularSkatersByDayMap(input = {}) {
     return merged;
 }
 
-function getRegularSkatersForDay(dayName = getGameDayName()) {
+function getRegularSkatersForDay(dayName = getLeagueDayName()) {
     const dayKey = String(dayName || '').trim().toLowerCase();
     const everydayPlayers = Array.isArray(regularSkatersByDay.everyday)
         ? regularSkatersByDay.everyday
@@ -1092,7 +1513,7 @@ function getRegularSkatersForDay(dayName = getGameDayName()) {
     return [...everydayPlayers, ...dayPlayers];
 }
 
-function getWeeklyAutoAddPlayers(dayName = getGameDayName()) {
+function getWeeklyAutoAddPlayers(dayName = getLeagueDayName()) {
     const dayKey = String(dayName || '').trim().toLowerCase();
     const protectedList = getProtectedPlayersForDay(dayKey);
     const goalieList = getRegularGoaliesForDay(dayKey);
@@ -1160,7 +1581,7 @@ function getWeeklyCarryoverPlayersFromRoster() {
 }
 
 function buildRosterReleasePaymentAnnouncement() {
-    const email = String(paymentEmail || '').trim() || 'okosoff@outlook.com';
+    const email = String(paymentEmail || '').trim() || 'payments@example.com';
     return `Etransfer: ${email}\n{spots}\n{joinMessage}`;
 }
 
@@ -1245,7 +1666,7 @@ let customTitle = `Phan's ${getGameDayName()} Hockey`;
 let announcementEnabled = false;
 let announcementText = '';
 let announcementImages = [];
-let paymentEmail = String(process.env.PAYMENT_EMAIL || 'okosoff@outlook.com').trim();
+let paymentEmail = String(process.env.PAYMENT_EMAIL || 'payments@example.com').trim();
 let rosterReleaseAnnouncementText = buildRosterReleasePaymentAnnouncement();
 let collectorPageEnabled = false; // Payment page ON/OFF toggle from main admin; defaults OFF until enabled
 
@@ -1275,6 +1696,43 @@ function getCurrentETTime() {
     const etDate = new Date(year, month - 1, day, hour, minute, second);
     return etDate;
 }
+
+
+function getLeagueWeekInfo(
+    slotDate = getCurrentLeagueSlotDate()
+) {
+    const date = parsePresetCalendarDate(slotDate);
+
+    if (!date) {
+        throw new Error('Invalid league week date');
+    }
+
+    return getWeekNumber(new Date(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        12, 0, 0
+    ));
+}
+
+function getHistoryWeekInfo() {
+    if (getEffectiveRosterReleasedState()) {
+        const week = Number(currentWeekData?.weekNumber);
+        const year = Number(currentWeekData?.year);
+
+        if (
+            Number.isInteger(week) &&
+            week >= 1 && week <= 53 &&
+            Number.isInteger(year) &&
+            year >= 2000
+        ) {
+            return {week,year};
+        }
+    }
+
+    return getLeagueWeekInfo();
+}
+
 
 function getWeekNumber(date) {
     const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
@@ -1513,6 +1971,62 @@ function getWeeklyResetCatchupMinutes() {
     return WEEKLY_RESET_CATCHUP_MINUTES_DEFAULT;
 }
 
+
+// BEGIN EXACT GAME RESET SAFETY
+
+function parsePresetCalendarDate(value) {
+    if (typeof value !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+
+    const date = new Date(value + 'T00:00:00Z');
+
+    if (!Number.isFinite(date.getTime()) ||
+        date.toISOString().slice(0, 10) !== value) return null;
+
+    return date;
+}
+
+function isAfterActualGame(etTime, dateValue, parsedTime) {
+    const date = parsePresetCalendarDate(dateValue);
+
+    if (!date || !parsedTime ||
+        date.getUTCDay() !== parsedTime.dayIndex) return false;
+
+    const gameMinute = Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        parsedTime.hour24,
+        parsedTime.minute
+    );
+
+    const currentMinute = Date.UTC(
+        etTime.getFullYear(),
+        etTime.getMonth(),
+        etTime.getDate(),
+        etTime.getHours(),
+        etTime.getMinutes()
+    );
+
+    return currentMinute > gameMinute;
+}
+
+function getNextGameDateAfterReset(completedDate, regularDow) {
+    const date = parsePresetCalendarDate(completedDate);
+
+    if (!date || !Number.isInteger(regularDow) ||
+        regularDow < 0 || regularDow > 6) return null;
+
+    const daysAhead =
+        (regularDow - date.getUTCDay() + 7) % 7 || 7;
+
+    date.setUTCDate(date.getUTCDate() + daysAhead);
+
+    return date.toISOString().slice(0, 10);
+}
+
+// END EXACT GAME RESET SAFETY
+
 function canSafelyRunWeeklyReset(etTime = getCurrentETTime(), resetAt = resetWeekSchedule && resetWeekSchedule.at, resetCheck = null) {
     const registeredPlayerCount = Array.isArray(players) ? players.length : 0;
     const waitlistCount = Array.isArray(waitlist) ? waitlist.length : 0;
@@ -1550,7 +2064,23 @@ function canSafelyRunWeeklyReset(etTime = getCurrentETTime(), resetAt = resetWee
         };
     }
 
-    const gameScheduleSafety = validateResetScheduleAgainstGame(resetAt, gameTime);
+    const completedGameDate = getCurrentRosterGameDate();
+    const completedGameTime = getCurrentRosterGameTime();
+
+    if (!isAfterActualGame(
+        etTime,
+        completedGameDate,
+        parseGameTimeStringLoose(completedGameTime)
+    )) {
+        return {
+            ok: false,
+            reason: 'Blocked weekly reset: actual game date/time has not passed or is invalid.'
+        };
+    }
+
+    const gameScheduleSafety = validateResetScheduleAgainstGame(
+        resetAt, completedGameTime
+    );
     if (!gameScheduleSafety.ok) {
         return gameScheduleSafety;
     }
@@ -1560,7 +2090,7 @@ function canSafelyRunWeeklyReset(etTime = getCurrentETTime(), resetAt = resetWee
         return rosterScheduleSafety;
     }
 
-    const gamePoint = getGameSchedulePointFromGameTime(gameTime);
+    const gamePoint = getGameSchedulePointFromGameTime(completedGameTime);
     const minutesAfterLatestGame = minutesSinceLatestWeeklyOccurrence(gamePoint, etTime);
     if (!Number.isFinite(minutesAfterLatestGame) || minutesAfterLatestGame <= 0) {
         return {
@@ -1704,6 +2234,15 @@ function getDynamicScheduleDatetimeLocalValues(etDate = getCurrentETTime()) {
         resetWeekAt
     };
 
+    if (!getEffectiveRosterReleasedState()) {
+        values.rosterReleaseAt =
+            effectiveGameReleaseTarget()?.at || '';
+    }
+
+    if (upcomingGamePresetState.exactCycle) {
+        return values;
+    }
+
     if (signupLockSchedule && signupLockSchedule.enabled && signupLockSchedule.start && signupLockSchedule.end) {
         const activeWindow = isNowInWindow(signupLockSchedule.start, signupLockSchedule.end, etDate);
         const startParts = activeWindow
@@ -1718,7 +2257,10 @@ function getDynamicScheduleDatetimeLocalValues(etDate = getCurrentETTime()) {
         values.signupLockEndAt = etPartsToDatetimeLocal(endParts);
     }
 
-    if (rosterReleaseSchedule && rosterReleaseSchedule.enabled && rosterReleaseSchedule.at) {
+    if (getEffectiveRosterReleasedState() &&
+        rosterReleaseSchedule &&
+        rosterReleaseSchedule.enabled &&
+        rosterReleaseSchedule.at) {
         // Manual schedules keep the exact saved release target visible until
         // that release actually succeeds. Do not silently jump the display to
         // next Sunday when the current Sunday's release was missed.
@@ -1879,11 +2421,106 @@ function shouldAutoBuildMissingSchedules(scheduleSettings = {}) {
 }
 
 function isManualScheduleMode() {
+    if (upcomingGamePresetState.exactCycle) {
+        return true;
+    }
+
     return String(scheduleMode || 'auto').toLowerCase() === 'manual';
 }
 
 function canAutoRebuildSchedules() {
     return AUTO_BUILD_WEEKLY_SCHEDULES_FROM_GAMETIME && !isManualScheduleMode();
+}
+
+
+// Sunday: roster release and cancellation are fixed
+// at five hours before the scheduled game.
+function fiveHourReleaseTarget(date, time) {
+    const d = parsePresetCalendarDate(date);
+    const t = parseGameTimeStringLoose(time);
+
+    if (!d || !t ||
+        d.getUTCDay() !== t.dayIndex) {
+        return null;
+    }
+
+    const release = new Date(
+        d.getTime() +
+        (t.hour24 * 60 + t.minute - 300) * 60000
+    );
+
+    return {
+        at: release.toISOString().slice(0,16),
+        point: {
+            dow: release.getUTCDay(),
+            hour: release.getUTCHours(),
+            minute: release.getUTCMinutes()
+        }
+    };
+}
+
+
+function currentGameReleaseOverride() {
+    const override = rosterReleaseSchedule?.currentGameOverride;
+
+    if (!override ||
+        override.gameDate !== gameDate ||
+        override.gameTime !== gameTime ||
+        typeof override.at !== 'string') {
+        return null;
+    }
+
+    const deadline =
+        parseCancellationDeadlineLocal(override.at);
+
+    const gameStart = getGameStartEtDate();
+
+    if (!deadline || !gameStart ||
+        deadline >= gameStart) return null;
+
+    return override;
+}
+
+function effectiveGameReleaseTarget() {
+    const override = currentGameReleaseOverride();
+
+    if (!override) {
+        return fiveHourReleaseTarget(gameDate,gameTime);
+    }
+
+    return {
+        at:override.at,
+        point:parseDatetimeLocalToDowTime(override.at)
+    };
+}
+
+function synchronizeFiveHourRosterRelease() {
+    if (getEffectiveRosterReleasedState()) return false;
+
+    const override = currentGameReleaseOverride();
+    const target = effectiveGameReleaseTarget();
+
+    const nextAt = target?.at || '';
+    const nextPoint = target?.point || null;
+
+    const nextSchedule = {
+        ...rosterReleaseSchedule,
+        at:nextPoint
+    };
+
+    if (!override) {
+        delete nextSchedule.currentGameOverride;
+    }
+
+    const changed =
+        rosterReleaseAt !== nextAt ||
+        JSON.stringify(rosterReleaseSchedule) !==
+        JSON.stringify(nextSchedule);
+
+    rosterReleaseAt = nextAt;
+    rosterReleaseSchedule = nextSchedule;
+
+    return changed;
 }
 
 function buildAutoSchedulesFromGameTime(selectedGameTime = gameTime, anchorDate = gameDate) {
@@ -1944,11 +2581,33 @@ function buildAutoSchedulesFromGameTime(selectedGameTime = gameTime, anchorDate 
 
     signupLockStartAt = toLocalString(lockStartParts);
     signupLockEndAt = toLocalString(lockEndParts);
-    rosterReleaseAt = toLocalString(rosterReleaseParts);
+    const dynamicRelease = fiveHourReleaseTarget(
+        safeDate,selectedGameTime
+    );
+
+    rosterReleaseAt = dynamicRelease?.at || '';
+    rosterReleaseSchedule.at =
+        dynamicRelease?.point || null;
     resetWeekAt = toLocalString(resetParts);
 }
 
 function shouldBeLocked() {
+    if (upcomingGamePresetState.exactCycle) {
+        if (!signupLockSchedule?.enabled) return false;
+
+        const start = presetLocalMinuteKey(signupLockStartAt);
+        const end = presetLocalMinuteKey(signupLockEndAt);
+        const now = nowETMinuteKey(getCurrentETTime());
+
+        if (!Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            end <= start) {
+            return true;
+        }
+
+        return now >= start && now < end;
+    }
+
     if (!signupLockSchedule || !signupLockSchedule.enabled) return false;
     if (!signupLockSchedule.start || !signupLockSchedule.end) return false;
     return isNowInWindow(signupLockSchedule.start, signupLockSchedule.end);
@@ -1961,6 +2620,15 @@ function getResetLockStartedMinuteKey() {
 }
 
 function getResetLockUnlockMinuteKey(etDate = getCurrentETTime()) {
+    const exactUnlock =
+        upcomingGamePresetState.resetUnlockAt;
+
+    if (exactUnlock) {
+        const key = presetLocalMinuteKey(exactUnlock);
+
+        return Number.isFinite(key) ? key : null;
+    }
+
     if (!signupLockSchedule || !signupLockSchedule.end) return null;
 
     const resetLockStartedMinuteKey = getResetLockStartedMinuteKey();
@@ -2057,70 +2725,77 @@ function checkAutoLock() {
 // Auto-release roster using recurring weekly ET schedule
 async function autoReleaseRoster() {
     const etTime = getCurrentETTime();
+    synchronizeFiveHourRosterRelease();
 
     if (!rosterReleaseSchedule || !rosterReleaseSchedule.enabled) return false;
     if (!rosterReleaseSchedule.at) return false;
-    if (rosterReleased || players.length === 0) return false;
+    if (getEffectiveRosterReleasedState() || players.length === 0) return false;
 
     // Do not let the recurring catch-up window release a newly reset week before
     // the first roster-release date/time associated with its next game. This is
     // especially important for Sunday games reset shortly after the prior
     // Sunday's release, when that old occurrence is still inside catch-up.
-    const configuredReleaseParts = parseDatetimeLocalToETDate(rosterReleaseAt);
-    if (configuredReleaseParts && !isEtTimeOnOrAfterParts(etTime, configuredReleaseParts)) {
+
+    const configuredReleaseParts =
+        parseDatetimeLocalToETDate(rosterReleaseAt);
+
+    if (!configuredReleaseParts) return false;
+
+    const releaseCatchupMinutes = Number(
+        process.env.ROSTER_RELEASE_CATCHUP_MINUTES ||
+        (31 * 60)
+    );
+
+    const targetParts = configuredReleaseParts;
+
+    const lagMinutes =
+        minutesSinceEtParts(targetParts,etTime);
+
+    if (!Number.isFinite(lagMinutes) ||
+        lagMinutes < 0 ||
+        lagMinutes > releaseCatchupMinutes) {
         return false;
     }
 
-    const releaseCatchupMinutes = Number(process.env.ROSTER_RELEASE_CATCHUP_MINUTES || (31 * 60));
-    let releaseCheck;
-
-    if (isManualScheduleMode() && configuredReleaseParts) {
-        // The saved datetime is the FIRST allowed manual target, while the
-        // weekday/time schedule repeats every week. Previously, if one Friday
-        // release was missed by more than the catch-up window, the stale saved
-        // date remained authoritative forever and every later Friday was
-        // rejected. Use the latest weekly occurrence once the original anchor
-        // has been reached so the schedule can recover on following weeks.
-        const latestWeeklyParts = getLatestOccurrenceEtParts(rosterReleaseSchedule.at, etTime);
-        const configuredKey = etPartsToMinuteKey(configuredReleaseParts);
-        const latestWeeklyKey = etPartsToMinuteKey(latestWeeklyParts);
-        const targetParts = (
-            latestWeeklyParts &&
-            Number.isFinite(configuredKey) &&
-            Number.isFinite(latestWeeklyKey) &&
-            latestWeeklyKey >= configuredKey
-        ) ? latestWeeklyParts : configuredReleaseParts;
-
-        const lagMinutes = minutesSinceEtParts(targetParts, etTime);
-        if (!Number.isFinite(lagMinutes) || lagMinutes < 0 || lagMinutes > releaseCatchupMinutes) {
-            return false;
-        }
-
-        const occurrenceKey = getOccurrenceKeyFromEtParts(rosterReleaseSchedule.at, targetParts);
-        if (lastExactRosterReleaseRunAt === occurrenceKey) return false;
-
-        releaseCheck = {
-            shouldRun: true,
-            reason: lagMinutes === 0 ? 'manual_weekly_target' : 'manual_weekly_catchup',
-            occurrenceKey,
-            minuteKey: String(nowETMinuteKey(etTime)),
-            lagMinutes,
-            targetParts
-        };
-    } else {
-        releaseCheck = shouldRunScheduledAction(
-            rosterReleaseSchedule.at,
-            lastExactRosterReleaseRunAt,
-            etTime,
-            releaseCatchupMinutes
+    const occurrenceKey =
+        getOccurrenceKeyFromEtParts(
+            rosterReleaseSchedule.at,targetParts
         );
-        if (!releaseCheck.shouldRun) return false;
+
+    if (lastExactRosterReleaseRunAt === occurrenceKey) {
+        return false;
     }
 
-    // Commit the occurrence marker only after the release is persisted.
-    // A failed attempt must remain eligible for the next scheduler tick.
+    const releaseCheck = {
+        shouldRun: true,
+        reason: lagMinutes === 0
+            ? 'five-hour-target'
+            : 'five-hour-catchup',
+        occurrenceKey,
+        minuteKey: String(nowETMinuteKey(etTime)),
+        lagMinutes,
+        targetParts
+    };
+
+    if (!pool) {
+        console.error('Automatic roster release blocked: database unavailable');
+        return false;
+    }
+
+    const beforeRelease = {
+        players: structuredClone(players),
+        currentWeekData: structuredClone(currentWeekData),
+        rosterReleased,
+        collectorPageEnabled,
+        resetArmed,
+        rosterReleaseAt,
+        lastExactRosterReleaseRunAt,
+        lastExactRosterReleaseMinuteKey
+    };
+
     try {
-        const { week, year } = getWeekNumber(etTime);
+        const { week, year } = getLeagueWeekInfo();
+        const cancellationTiming = getCancellationTimingStatus(etTime);
         const teams = generateFairTeams();
 
         rosterReleased = true;
@@ -2135,6 +2810,13 @@ async function autoReleaseRoster() {
             year: year,
             releaseDate: new Date().toISOString(),
             rosterReleaseTime: Date.now(),
+            cancellationDeadlineAt:
+                formatCancellationDeadlineLocal(
+                    cancellationTiming.deadline
+                ),
+            cancellationDeadlineSource:
+                cancellationTiming.deadlineSource,
+
             gameLocation: gameLocation,
             gameTime: gameTime,
             gameDate: gameDate,
@@ -2142,50 +2824,67 @@ async function autoReleaseRoster() {
             darkTeam: teams.darkTeam
         };
 
-        if (pool) {
-            for (const player of players) {
-                await pool.query('UPDATE players SET team = $1 WHERE id = $2', [player.team, player.id]);
-            }
-
-            await saveWeekHistory(year, week, teams.whiteTeam, teams.darkTeam);
-
-            await pool.query(
-                'INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2',
-                ['announcementEnabled', announcementEnabled.toString()]
-            );
-            await pool.query(
-                'INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2',
-                ['announcementText', announcementText]
-            );
-        }
-
         // Advance the manual target only after a successful release. This makes
         // the admin date reflect what actually happened rather than merely what
         // the recurring weekday calculation predicts.
-        if (isManualScheduleMode() && configuredReleaseParts) {
+        if (
+            isManualScheduleMode() &&
+            configuredReleaseParts &&
+            !upcomingGamePresetState.exactCycle
+        ) {
             const releasedTargetParts = (releaseCheck && releaseCheck.targetParts) || configuredReleaseParts;
             rosterReleaseAt = etPartsToDatetimeLocal(addMinutesToEtParts(releasedTargetParts, 7 * 24 * 60));
         }
 
-        const releaseSave = await saveData();
-        if (releaseSave === false || (releaseSave && releaseSave.success === false)) {
-            throw new Error('Roster release persistence failed');
-        }
         lastExactRosterReleaseRunAt = releaseCheck.occurrenceKey;
         lastExactRosterReleaseMinuteKey = releaseCheck.minuteKey;
-        await saveData();
+
+        const releaseSave = await saveData(
+            'automatic-roster-release',
+            { forcePersist: true }
+        );
+
+        if (!releaseSave?.ok ||
+            !releaseSave.database?.ok ||
+            releaseSave.database.mode !== 'postgres') {
+
+            throw new Error(
+                releaseSave?.error ||
+                'Roster release persistence failed'
+            );
+        }
+
         console.log(`[ET SCHEDULER] Automatic roster released for ${releaseCheck.occurrenceKey}`);
         return true;
     } catch (error) {
         console.error('Auto-release error:', error);
-        // Re-read durable state on a future scheduler tick rather than
-        // permanently marking an unsuccessful attempt as complete.
+        players = beforeRelease.players;
+        currentWeekData = beforeRelease.currentWeekData;
+        rosterReleased = beforeRelease.rosterReleased;
+        collectorPageEnabled = beforeRelease.collectorPageEnabled;
+        resetArmed = beforeRelease.resetArmed;
+        rosterReleaseAt = beforeRelease.rosterReleaseAt;
+
+        lastExactRosterReleaseRunAt =
+            beforeRelease.lastExactRosterReleaseRunAt;
+
+        lastExactRosterReleaseMinuteKey =
+            beforeRelease.lastExactRosterReleaseMinuteKey;
+
+        console.warn(
+            '[ET SCHEDULER] Roster release rolled back; retry eligible'
+        );
+
         return false;
     }
 }
 
 // --- AUTO-ADD PLAYERS FUNCTION ---
-async function addAutoPlayers(autoPlayers = getWeeklyAutoAddPlayers()) {
+async function addAutoPlayers(
+    autoPlayers = getWeeklyAutoAddPlayers(),
+    options = {}
+) {
+    const memoryOnly = options.memoryOnly === true;
     console.log(`Adding auto-players for new week (${getGameDayName()}): ${autoPlayers.map(p => `${p.firstName} ${p.lastName}`).join(', ')}`);
     let addedCount = 0;
 
@@ -2222,12 +2921,26 @@ async function addAutoPlayers(autoPlayers = getWeeklyAutoAddPlayers()) {
             regularGoalie: !!autoPlayer.regularGoalie
         };
 
+        if (memoryOnly) {
+            while (players.some(p => p.id === newPlayer.id)) {
+                newPlayer.id++;
+            }
+        }
+
         applyPersistentPlayerNickname(newPlayer);
         applyPersistentAdminRating(newPlayer);
         applyPersistentPiaPayment(newPlayer);
 
+        // Initialize the same rating profile used when
+        // loading players from PostgreSQL after restart.
+        Object.assign(
+            newPlayer,
+            hydratePlayerRatingProfile(newPlayer)
+        );
+
+
         try {
-            if (pool) {
+            if (pool && !memoryOnly) {
                 await pool.query(
                     `INSERT INTO players (id, first_name, last_name, nickname, phone, payment_method, paid, paid_amount, payment_status, pia_date, rating, admin_rating, admin_adjustment, final_rating, is_goalie, team, registered_at, rules_agreed, protected, admin_only_remove, regular_goalie)
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
@@ -2247,11 +2960,13 @@ async function addAutoPlayers(autoPlayers = getWeeklyAutoAddPlayers()) {
             addedCount++;
             console.log(`Added ${autoPlayer.firstName} ${autoPlayer.lastName}`);
         } catch (err) {
+            if (memoryOnly) throw err;
+
             console.error(`Error adding ${autoPlayer.firstName} ${autoPlayer.lastName}:`, err);
         }
     }
 
-    if (addedCount > 0) {
+    if (addedCount > 0 && !memoryOnly) {
         await saveData();
     }
     console.log(`Auto-added ${addedCount} players`);
@@ -2266,6 +2981,69 @@ function checkMaintenanceModeSchedule() {
     return false;
 }
 
+
+
+// BEGIN GAME PRESET ACTIVATION
+function applyUpcomingGamePreset(nextDate) {
+    const regular = getRegularPresetSettings();
+    const previous = upcomingGamePresetState.active;
+    const timestamp = new Date().toISOString();
+
+    let presets = upcomingGamePresetState.presets.map(p =>
+        previous && p.slotDate === previous.slotDate &&
+        p.status === 'applied'
+            ? { ...p, status: 'completed', completedAt: timestamp }
+            : p
+    );
+
+    const next = presets.find(p =>
+        p.slotDate === nextDate &&
+        p.status === 'scheduled' &&
+        ['venue', 'game'].includes(p.kind) &&
+        !p.cancelled
+    );
+
+    gameLocation = regular.gameLocation;
+    gameTime = regular.gameTime;
+    gameDate = nextDate;
+
+    if (next) {
+        if (next.kind === 'game') {
+            gameTime = next.gameTime;
+        }
+        const applied = {
+            ...next,
+            gameDate: next.gameDate || nextDate,
+            gameTime,
+            status: 'applied',
+            appliedAt: timestamp
+        };
+
+        gameLocation = applied.gameLocation;
+        gameDate = applied.gameDate;
+
+        upcomingGamePresetState = {
+            regular,
+            active: applied,
+            presets: presets.map(p =>
+                p.slotDate === applied.slotDate ? applied : p
+            )
+        };
+
+        console.log('[GAME PRESETS] Applied venue preset:', nextDate);
+    } else {
+        upcomingGamePresetState = {
+            regular: null,
+            active: null,
+            presets
+        };
+
+        if (previous) {
+            console.log('[GAME PRESETS] Regular venue restored');
+        }
+    }
+}
+// END GAME PRESET ACTIVATION
 
 // Weekly reset using recurring weekly ET schedule
 async function checkWeeklyReset() {
@@ -2297,6 +3075,79 @@ async function checkWeeklyReset() {
     }
     console.log(`[ET SCHEDULER] Weekly reset approved at ${resetCheck.minuteKey}: ${resetSafety.reason}`);
 
+    const completedGameDate = getCurrentRosterGameDate();
+
+    const completedLeagueSlot = getCurrentLeagueSlotDate();
+
+    const completedUnlockAt =
+        getCurrentPresetCycleUnlockAt(etTime);
+    const regularGameTime = parseGameTimeStringLoose(
+        getRegularPresetSettings().gameTime
+    );
+
+    const nextPresetGameDate = getNextGameDateAfterReset(
+        completedLeagueSlot,
+        regularGameTime?.dayIndex
+    );
+
+    if (!nextPresetGameDate) {
+        console.error('[GAME PRESETS] Reset blocked: invalid next game date');
+        return false;
+    }
+
+    const pendingTimePreset = upcomingGamePresetState.presets.find(
+        p => p.slotDate === nextPresetGameDate &&
+             p.status === 'scheduled' &&
+             p.kind === 'game'
+    );
+
+    const restoringRegularTime =
+        upcomingGamePresetState.active?.kind === 'game';
+
+
+    let nextPresetSchedulePlan = null;
+    let regularPresetSchedules = null;
+
+    if (pendingTimePreset || restoringRegularTime ||
+        upcomingGamePresetState.regularSchedules ||
+        upcomingGamePresetState.exactCycle) {
+
+        const nextTime = pendingTimePreset
+            ? pendingTimePreset.gameTime
+            : getRegularPresetSettings().gameTime;
+
+        regularPresetSchedules =
+            upcomingGamePresetState.regularSchedules ||
+            captureRegularPresetSchedules();
+
+        if (signupLockSchedule?.enabled && !completedUnlockAt) {
+            console.error(
+                '[GAME PRESETS] Missing preceding unlock target'
+            );
+
+            return false;
+        }
+
+        nextPresetSchedulePlan = planRescheduledGame(
+            nextPresetGameDate,
+            pendingTimePreset?.gameDate || nextPresetGameDate,
+            parseGameTimeStringLoose(nextTime),
+            regularPresetSchedules,
+            cancellationCutoffHours,
+            presetEtLocalString(etTime),
+            completedUnlockAt
+        );
+
+        if (!nextPresetSchedulePlan.ok) {
+            console.error(
+                '[GAME PRESETS] Reset blocked:',
+                nextPresetSchedulePlan.error
+            );
+            return false;
+        }
+
+    }
+
     // Do not mark this occurrence as completed until the weekly reset has
     // actually finished. Marking it here used to permanently suppress retries
     // if a later snapshot/history/reset step failed.
@@ -2313,7 +3164,7 @@ async function checkWeeklyReset() {
         console.error('[ET SCHEDULER] Weekly reset BLOCKED: database unavailable for pre-reset snapshot.');
         return false;
     }
-    const beforeWeeklyReset = buildFullDataSnapshot();
+    const beforeWeeklyReset = structuredClone(buildFullDataSnapshot());
     try {
         const preResetBackup = await insertDatabaseSnapshot(beforeWeeklyReset, 'pre-weekly-reset', pool);
         if (!preResetBackup || !preResetBackup.ok || !preResetBackup.id) {
@@ -2326,11 +3177,14 @@ async function checkWeeklyReset() {
         return false;
     }
 
+    try {
     // Preserve persistent player profile fields before clearing the weekly roster.
     rememberCurrentAdminRatings();
     rememberCurrentPlayerNicknames();
     rememberCurrentPiaPaymentsAndExpire(etTime);
     const weeklyAutoAdds = mergeAutoAddPlayers(getWeeklyAutoAddPlayers(), getWeeklyCarryoverPlayersFromRoster());
+
+    let completedHistory = null;
 
     if (
         rosterReleased &&
@@ -2340,12 +3194,12 @@ async function checkWeeklyReset() {
          (Array.isArray(currentWeekData.darkTeam) && currentWeekData.darkTeam.length > 0)) &&
         pool
     ) {
-        await saveWeekHistory(
-            currentWeekData.year,
-            currentWeekData.weekNumber,
-            currentWeekData.whiteTeam,
-            currentWeekData.darkTeam
-        );
+        completedHistory = structuredClone({
+            ...currentWeekData,
+            gameDate: getCurrentRosterGameDate(),
+            gameTime: getCurrentRosterGameTime(),
+            gameLocation: getCurrentRosterGameLocation()
+        });
     }
 
     remainingSkaterSpots = skaterCapacity;
@@ -2357,14 +3211,35 @@ async function checkWeeklyReset() {
     collectorPageEnabled = false;
     resetArmed = false;
     lastResetWeek = currentWeek;
-    gameDate = calculateNextGameDate();
-    if (canAutoRebuildSchedules()) {
+    applyUpcomingGamePreset(nextPresetGameDate);
+
+    if (nextPresetSchedulePlan) {
+        applyPlannedPresetSchedules(
+            nextPresetSchedulePlan,
+            regularPresetSchedules,
+            !!pendingTimePreset
+        );
+
+        upcomingGamePresetState.exactCycle =
+            !!pendingTimePreset ||
+            restoringRegularTime ||
+            nextPresetSchedulePlan.adjusted.length > 0;
+        upcomingGamePresetState.resetUnlockAt =
+            completedUnlockAt;
+
+        console.log(
+            '[GAME PRESETS] Schedule adjustments:',
+            nextPresetSchedulePlan.adjusted.join(', ') || 'none'
+        );
+    } else if (canAutoRebuildSchedules()) {
         buildAutoSchedulesFromGameTime(gameTime, gameDate);
     }
 
+    const nextLeagueWeek = getLeagueWeekInfo();
+
     currentWeekData = {
-        weekNumber: currentWeek,
-        year: currentYear,
+        weekNumber: nextLeagueWeek.week,
+        year: nextLeagueWeek.year,
         releaseDate: null,
         whiteTeam: [],
         darkTeam: []
@@ -2372,6 +3247,7 @@ async function checkWeeklyReset() {
 
     manualOverride = true;
     manualOverrideState = `reset-lock:${nowETMinuteKey(etTime)}`;
+
     requirePlayerCode = true;
     maintenanceMode = false;
     collectorPageEnabled = false;
@@ -2382,12 +3258,14 @@ async function checkWeeklyReset() {
 
     // Do not delete tables separately here. saveData() replaces both rosters
     // within a single PostgreSQL transaction; a failed write rolls back both.
-    await addAutoPlayers(weeklyAutoAdds);
+    await addAutoPlayers(weeklyAutoAdds, {
+        memoryOnly: true
+    });
 
     // A successful reset is the only event allowed to advance the persisted
     // reset target. Manual Friday/Sunday schedules therefore keep the same
     // exact date on screen until the reset really happens.
-    if (isManualScheduleMode()) {
+    if (isManualScheduleMode() && !nextPresetSchedulePlan) {
         const completedResetParts = parseDatetimeLocalToETDate(resetWeekAt);
         if (completedResetParts) {
             // Advance from the occurrence actually completed, not from a
@@ -2401,7 +3279,10 @@ async function checkWeeklyReset() {
 
     lastExactResetRunAt = resetCheck.occurrenceKey;
     lastExactResetMinuteKey = resetCheck.minuteKey;
-    const resetSave = await saveData('weekly-reset');
+    const resetSave = await saveData('weekly-reset', {
+        forcePersist: true,
+        completedHistory
+    });
     if (!resetSave || !resetSave.ok || (pool && (!resetSave.database || !resetSave.database.ok))) {
         // The pre-reset DB snapshot is still available for recovery. Restore the
         // live process state so an unsuccessful reset does not appear successful.
@@ -2411,6 +3292,17 @@ async function checkWeeklyReset() {
     }
     console.log(`[ET SCHEDULER] Weekly reset completed successfully; next stored reset target: ${resetWeekAt || 'auto schedule'}`);
     return true;
+
+    } catch (err) {
+        applySnapshotToMemory(beforeWeeklyReset);
+
+        console.error(
+            '[ET SCHEDULER] Weekly reset failed; previous state restored:',
+            err
+        );
+
+        return false;
+    }
 }
 
 const BACKGROUND_SCHEDULER_ENABLED = String(process.env.BACKGROUND_SCHEDULER_ENABLED || 'true').toLowerCase() === 'true';
@@ -2438,12 +3330,16 @@ function buildPersistedStateFingerprint(snapshot = null) {
         regularSkatersByDay: payload.regularSkatersByDay,
         extraGoalieContacts: payload.extraGoalieContacts,
         persistentAdminRatings: payload.persistentAdminRatings,
+        arenaOptions: payload.appSettings?.arenaOptions
+            ?? payload.arenaOptions
+            ?? [],
         persistentPhoneOverrides: payload.persistentPhoneOverrides,
         customSignupCode: payload.customSignupCode,
         scheduleMode: payload.scheduleMode,
         gameLocation: payload.gameLocation,
         gameTime: payload.gameTime,
         gameDate: payload.gameDate,
+        upcomingGamePresetState: payload.upcomingGamePresetState,
         playerSignupCode: payload.playerSignupCode,
         requirePlayerCode: payload.requirePlayerCode,
         manualOverride: payload.manualOverride,
@@ -2477,6 +3373,15 @@ function buildPersistedStateFingerprint(snapshot = null) {
 let lastPersistedStateFingerprint = '';
 
 async function runSchedulerTick() {
+    if (portalShuttingDown) return;
+    return withPortalStateLock(runSchedulerTickLocked);
+}
+
+async function runSchedulerTickLocked() {
+    if (portalShuttingDown) return;
+    // A staging deployment must not release rosters or reset weeks on startup,
+    // incoming health checks, or page requests before Neon data is imported.
+    if (String(process.env.PORTAL_SCHEDULER_ACTIVE || 'true').toLowerCase() === 'false') return;
     if (schedulerRunning) return;
 
     const startedAt = Date.now();
@@ -2489,6 +3394,7 @@ async function runSchedulerTick() {
 
     try {
         const beforeFingerprint = buildPersistedStateFingerprint();
+        synchronizeFiveHourRosterRelease();
         checkMaintenanceModeSchedule();
         checkAutoLock();
         await autoReleaseRoster();
@@ -2743,7 +3649,9 @@ async function initDatabase() {
         await pruneDataAuditIfNeeded(true);
     } catch (err) {
         console.error('Database initialization error:', err);
-        loadDataFromFile();
+        // On Pi, never quietly continue with a separate file-based dataset.
+        // That would make signup/roster changes look saved while PostgreSQL is down.
+        throw err;
     }
 }
 
@@ -2790,6 +3698,9 @@ async function loadDataFromDB() {
         gameTime = String(settings.gameTime || requiredPortalSettings.gameTime).trim();
         if (settings.gameDate) gameDate = settings.gameDate;
         else gameDate = calculateNextGameDate();
+        upcomingGamePresetState = cloneUpcomingGamePresetState(
+            settings.upcomingGamePresetState
+        );
         playerSignupCode = /^\d{4}$/.test(String(settings.playerSignupCode || '').trim()) ? String(settings.playerSignupCode).trim() : requiredPortalSettings.signupCode;
         if (settings.requirePlayerCode !== undefined) requirePlayerCode = settings.requirePlayerCode;
         if (settings.manualOverride !== undefined) manualOverride = settings.manualOverride;
@@ -3033,9 +3944,9 @@ async function saveSetting(key, value) {
     }
 }
 
-const DATA_FILE = './data.json';
-const SETTINGS_BACKUP_FILE = './app-settings.backup.json';
-const SNAPSHOT_DIR = './data-backups';
+const DATA_FILE = process.env.PORTAL_DATA_FILE || './data.json';
+const SETTINGS_BACKUP_FILE = process.env.PORTAL_SETTINGS_BACKUP_FILE || './app-settings.backup.json';
+const SNAPSHOT_DIR = process.env.PORTAL_SNAPSHOT_DIR || './data-backups';
 const SNAPSHOT_RETENTION = Number(process.env.LOCAL_SNAPSHOT_RETENTION || 100);
 const DB_SNAPSHOT_RETENTION = Number(process.env.DB_SNAPSHOT_RETENTION || 365);
 const DB_SNAPSHOT_FORCE_ON_EVERY_SAVE = String(process.env.DB_SNAPSHOT_FORCE_ON_EVERY_SAVE || 'false').toLowerCase() === 'true';
@@ -3338,7 +4249,7 @@ async function getLatestDatabaseSnapshot() {
             score: ((Number(row.players_count) || 0) * 1000000) + ((Number(row.waitlist_count) || 0) * 1000) + (Date.parse(row.snapshot_saved_at || row.created_at || data.savedAt || '') || 0),
             source: 'database',
             snapshotId: row.id,
-            snapshotSavedAt: row.snapshot_saved_at || row.created_at || data.savedAt || null,
+            snapshotSavedAt: data.savedAt || row.snapshot_saved_at || row.created_at || null,
             snapshotReason: row.snapshot_reason || null
         };
     } catch (err) {
@@ -3417,7 +4328,7 @@ async function listAvailableSnapshots(limit = 100) {
                     source: 'database',
                     snapshotId: row.id,
                     file: `db:data_snapshots:${row.id}`,
-                    snapshotSavedAt: row.snapshot_saved_at || row.created_at || data.savedAt || null,
+                    snapshotSavedAt: data.savedAt || row.snapshot_saved_at || row.created_at || null,
                     snapshotReason: row.snapshot_reason || null,
                     playersCount: row.players_count,
                     waitlistCount: row.waitlist_count,
@@ -3546,10 +4457,18 @@ async function createManualSnapshot(reason = 'manual-create-snapshot', req = nul
 
 function applySnapshotToMemory(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return;
+    upcomingGamePresetState = cloneUpcomingGamePresetState(snapshot.upcomingGamePresetState);
 
     const snapshotCapacity = snapshot.skaterCapacity ?? snapshot.configuredMaxSkaters ?? snapshot.maxSkaters;
     skaterCapacity = normalizeSkaterCapacity(snapshotCapacity, MAX_SKATERS);
     if (snapshot.maxGoalies !== undefined || snapshot.appSettings?.maxGoalies !== undefined || snapshot.summary?.maxGoalies !== undefined) { const mg = Number(snapshot.maxGoalies ?? snapshot.appSettings?.maxGoalies ?? snapshot.summary?.maxGoalies); if (Number.isFinite(mg)) maxGoalies = Math.max(0, Math.floor(mg)); }
+    // Migration fix: restore persistent maps before applying player flags.
+    protectedPlayersByDay = normalizeProtectedPlayersByDayMap(snapshot.protectedPlayersByDay || {});
+    regularGoaliesByDay = normalizeRegularGoaliesByDayMap(snapshot.regularGoaliesByDay || snapshot.appSettings?.regularGoaliesByDay || {});
+    persistentAdminRatings = normalizePersistentAdminRatings(snapshot.persistentAdminRatings || {});
+    persistentPlayerNicknames = normalizePersistentPlayerNicknames(snapshot.persistentPlayerNicknames || {});
+    persistentPhoneOverrides = normalizePersistentPhoneOverrides(snapshot.persistentPhoneOverrides || {});
+    persistentPiaPayments = normalizePersistentPiaPayments(snapshot.persistentPiaPayments || {});
     players = Array.isArray(snapshot.players) ? snapshot.players.map(hydratePlayerRatingProfile).map(applyProtectedPlayerFlags) : [];
     waitlist = Array.isArray(snapshot.waitlist) ? snapshot.waitlist.map(hydratePlayerRatingProfile) : [];
     const snapshotRemainingSpots = snapshot.remainingSkaterSpots ?? snapshot.playerSpots;
@@ -3557,12 +4476,25 @@ function applySnapshotToMemory(snapshot) {
         ? normalizeSkaterCapacity(snapshotRemainingSpots, 0)
         : Math.max(0, skaterCapacity - players.filter(p => !(p && p.isGoalie)).length);
     gameLocation = snapshot.gameLocation ?? snapshot.appSettings?.selectedArena ?? gameLocation;
+    const restoredArenaOptions =
+        snapshot.appSettings?.arenaOptions
+        ?? snapshot.arenaOptions;
+
+    if (Array.isArray(restoredArenaOptions)) {
+        arenaOptions = normalizeArenaOptions(
+            restoredArenaOptions
+        );
+    }
     gameTime = snapshot.gameTime ?? snapshot.appSettings?.selectedDayTime ?? gameTime;
     gameDate = snapshot.gameDate ?? calculateNextGameDate();
     playerSignupCode = snapshot.playerSignupCode ?? playerSignupCode;
     requirePlayerCode = snapshot.requirePlayerCode ?? requirePlayerCode;
     manualOverride = snapshot.manualOverride ?? manualOverride;
-    manualOverrideState = snapshot.manualOverrideState ?? manualOverrideState;
+    if (Object.prototype.hasOwnProperty.call(
+        snapshot, 'manualOverrideState'
+    )) {
+        manualOverrideState = snapshot.manualOverrideState;
+    }
     lastResetWeek = snapshot.lastResetWeek ?? lastResetWeek;
     rosterReleased = snapshot.rosterReleased ?? rosterReleased;
     resetArmed = snapshot.resetArmed ?? resetArmed;
@@ -3962,13 +4894,131 @@ function applyPaymentStatusToPlayer(player, status, options = {}) {
     return player;
 }
 
-async function replaceDatabaseStateFromMemory(reason = 'saveData', snapshot = null) {
+
+async function acquireRosterReleaseTransactionLock(client) {
+    await client.query(
+        'SELECT pg_advisory_xact_lock(7042026, 175)'
+    );
+}
+
+async function verifyCommittedRosterRelease(
+    expectedMarker,
+    markerKey = 'lastExactRosterReleaseRunAt'
+) {
+    const probe = await pool.connect();
+    let discard = false;
+
+    try {
+        await probe.query('BEGIN');
+
+        // Wait until the original transaction has resolved.
+        await acquireRosterReleaseTransactionLock(probe);
+
+        const result = await probe.query(
+            `SELECT value::jsonb #>> '{}' AS marker
+             FROM settings
+             WHERE key = $1`,
+            [markerKey]
+        );
+
+        return result.rows[0]?.marker === expectedMarker;
+
+    } finally {
+        try {
+            await probe.query('ROLLBACK');
+        } catch (_) {
+            discard = true;
+        }
+
+        probe.release(discard);
+    }
+}
+
+async function commitRosterReleaseTransaction(
+    client, payload, discardClient,
+    markerKey = 'lastExactRosterReleaseRunAt'
+) {
+    const expectedMarker =
+        payload[markerKey];
+
+    if (typeof expectedMarker !== 'string' ||
+        !expectedMarker) {
+        throw new Error('Missing critical transaction marker');
+    }
+
+    try {
+        await client.query('COMMIT');
+        return;
+
+    } catch (commitError) {
+        console.warn(
+            'Critical transaction commit uncertain; verifying database'
+        );
+
+        // Never reuse a connection with uncertain transaction state.
+        discardClient();
+
+        // Keep the shared state queue occupied until PostgreSQL
+        // confirms the outcome. Do not overwrite uncertain state.
+        while (true) {
+            let committed;
+
+            try {
+                committed = await verifyCommittedRosterRelease(
+                    expectedMarker,
+                    markerKey
+                );
+            } catch (verificationError) {
+                console.error(
+                    'Commit verification unavailable:',
+                    verificationError.message
+                );
+
+                await new Promise(
+                    resolve => setTimeout(resolve, 2000)
+                );
+
+                continue;
+            }
+
+            if (committed) {
+                console.log(
+                    'PASS: Previously committed transaction confirmed'
+                );
+                return;
+            }
+
+            console.warn(
+                'Transaction not committed; rollback safe'
+            );
+
+            throw commitError;
+        }
+    }
+}
+
+async function replaceDatabaseStateFromMemory(reason = 'saveData', snapshot = null, options = {}) {
     if (!pool) return { ok: true, mode: 'file' };
     const payload = snapshot || buildFullDataSnapshot();
 
     const client = await pool.connect();
+    let clientReleased = false;
+
+    function discardTransactionClient() {
+        if (!clientReleased) {
+            clientReleased = true;
+            client.release(true);
+        }
+    }
     try {
         await client.query('BEGIN');
+
+        if (
+            reason === 'automatic-roster-release' ||
+            reason === 'weekly-reset'
+        ) {
+            await acquireRosterReleaseTransactionLock(client);
+        }
 
         const settingsEntries = [
             ['remainingSkaterSpots', remainingSkaterSpots],
@@ -3978,6 +5028,7 @@ async function replaceDatabaseStateFromMemory(reason = 'saveData', snapshot = nu
             ['gameLocation', gameLocation],
             ['gameTime', gameTime],
             ['gameDate', gameDate],
+            ['upcomingGamePresetState', upcomingGamePresetState],
             ['playerSignupCode', playerSignupCode],
             ['requirePlayerCode', requirePlayerCode],
             ['manualOverride', manualOverride],
@@ -4105,21 +5156,88 @@ async function replaceDatabaseStateFromMemory(reason = 'saveData', snapshot = nu
             );
         }
 
-        const dbSnapshotResult = await insertDatabaseSnapshot(payload, reason, client);
-        await client.query('COMMIT');
+        if (reason === 'automatic-roster-release') {
+            const released = payload.currentWeekData;
+
+            if (!released ||
+                !payload.rosterReleased ||
+                !released.year ||
+                !released.weekNumber ||
+                !Array.isArray(released.whiteTeam) ||
+                !Array.isArray(released.darkTeam)) {
+                throw new Error('Invalid automatic roster release payload');
+            }
+
+            await saveWeekHistory(
+                released.year,
+                released.weekNumber,
+                released.whiteTeam,
+                released.darkTeam,
+                client,
+                released
+            );
+        }
+
+        if (
+            reason === 'weekly-reset' &&
+            options.completedHistory
+        ) {
+            const completed = options.completedHistory;
+
+            await saveWeekHistory(
+                completed.year,
+                completed.weekNumber,
+                completed.whiteTeam,
+                completed.darkTeam,
+                client,
+                completed
+            );
+        }
+
+        const dbSnapshotResult = await insertDatabaseSnapshot(
+            payload, reason, client
+        );
+        if (reason === 'automatic-roster-release') {
+            await commitRosterReleaseTransaction(
+                client,
+                payload,
+                discardTransactionClient
+            );
+        } else if (reason === 'weekly-reset') {
+            await commitRosterReleaseTransaction(
+                client,
+                payload,
+                discardTransactionClient,
+                'lastExactResetRunAt'
+            );
+        } else {
+            await client.query('COMMIT');
+        }
         return { ok: true, mode: 'postgres', players: players.length, waitlist: waitlist.length, reason, dbSnapshot: dbSnapshotResult };
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        if (!clientReleased) {
+            await client.query('ROLLBACK').catch(() => {});
+        }
         throw err;
     } finally {
-        client.release();
+        if (!clientReleased) client.release();
     }
 }
 
 async function saveData(reason = 'saveData', options = {}) {
+    if (!options.snapshot) {
+        synchronizeFiveHourRosterRelease();
+    }
     const snapshot = options.snapshot || buildFullDataSnapshot();
     const fingerprint = options.fingerprint || buildPersistedStateFingerprint(snapshot);
-    const forcePersist = !!options.forcePersist || mustPersistWithoutStateChange(reason);
+    const criticalTransaction =
+        reason === 'automatic-roster-release' ||
+        reason === 'weekly-reset';
+
+    const forcePersist =
+        criticalTransaction ||
+        !!options.forcePersist ||
+        mustPersistWithoutStateChange(reason);
 
     saveQueue = saveQueue.then(async () => {
         if (!forcePersist && fingerprint && fingerprint === lastPersistedStateFingerprint) {
@@ -4133,15 +5251,36 @@ async function saveData(reason = 'saveData', options = {}) {
 
         let dbResult = null;
         try {
-            dbResult = await replaceDatabaseStateFromMemory(reason, snapshot);
+            dbResult = await replaceDatabaseStateFromMemory(reason, snapshot, options);
             writeSettingsBackup(reason);
             const localResult = persistDataToFile(reason, snapshot);
             lastPersistedStateFingerprint = fingerprint;
             await appendDataAudit('save', 'success', { reason, database: dbResult, localSnapshot: localResult, skipped: false });
             return { ok: true, database: dbResult, localSnapshot: localResult, skipped: false };
         } catch (err) {
-            const localResult = persistDataToFile(`db-failed-${reason}`, snapshot);
-            lastPersistedStateFingerprint = fingerprint;
+            if (criticalTransaction &&
+                dbResult?.ok && dbResult.mode === 'postgres') {
+
+                lastPersistedStateFingerprint = null;
+
+                console.error(
+                    'Database transaction committed; local persistence warning:',
+                    err.message
+                );
+
+                return {
+                    ok: true,
+                    database: dbResult,
+                    localWarning: err.message
+                };
+            }
+
+            const localResult =
+                criticalTransaction
+                    ? null
+                    : persistDataToFile(`db-failed-${reason}`, snapshot);
+            // Failed database writes must remain eligible for retry.
+            lastPersistedStateFingerprint = null;
             await appendDataAudit('save', 'error', {
                 reason,
                 error: err.message,
@@ -4228,20 +5367,21 @@ function maybeSnapshotOnRequest(req) {
     }).catch(() => {});
 }
 
-function maybeRunRequestSelfHeal(req) {
+async function maybeRunRequestSelfHeal(req) {
     if (!REQUEST_SELF_HEAL_ENABLED || !pool) return;
     const method = String(req?.method || '').toUpperCase();
     if (!['GET', 'HEAD'].includes(method)) return;
     const now = Date.now();
     if (now - lastRequestSelfHealAt < REQUEST_SELF_HEAL_MIN_INTERVAL_MS) return;
     lastRequestSelfHealAt = now;
-    runDatabaseSelfHeal('request').catch(err => console.error('Request self-heal error:', err));
+    await runDatabaseSelfHeal('request').catch(err => console.error('Request self-heal error:', err));
 }
 
 
 function buildFullDataSnapshot() {
     const savedAt = new Date().toISOString();
     return {
+        upcomingGamePresetState: cloneUpcomingGamePresetState(upcomingGamePresetState),
         snapshotVersion: 2,
         remainingSkaterSpots,
         skaterCapacity,
@@ -4638,28 +5778,133 @@ function getGameStartEtDate() {
     return new Date(year, month - 1, day, parsedTime.hour24, parsedTime.minute, 0, 0);
 }
 
-function getCancellationTimingStatus(etNow = getCurrentETTime()) {
-    // Cancellation cutoff follows the scheduled game start time.
-    const gameStart = getGameStartEtDate();
-    if (!gameStart || Number.isNaN(gameStart.getTime())) {
-        return {
-            gameStart: null,
-            rosterRelease: null,
-            hoursUntilGame: null,
-            hoursUntilRosterRelease: null,
-            isLateCancelWindow: false
-        };
+function parseCancellationDeadlineLocal(value) {
+    const text = String(value || '');
+
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(text)) {
+        return null;
     }
 
-    const hoursUntilGame = (gameStart.getTime() - etNow.getTime()) / (1000 * 60 * 60);
+    const [y,m,d,h,min] = text.split(/[-T:]/).map(Number);
+    const result = new Date(y,m-1,d,h,min,0,0);
+
+    return formatCancellationDeadlineLocal(result) === text
+        ? result : null;
+}
+
+function formatCancellationDeadlineLocal(date) {
+    if (!date || !Number.isFinite(date.getTime())) {
+        return null;
+    }
+
+    const pad = value => String(value).padStart(2,'0');
+
+    return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function getScheduledCancellationDeadline(gameStart) {
+    if (!gameStart || !Number.isFinite(gameStart.getTime())) {
+        return null;
+    }
+
+    const released = getEffectiveRosterReleasedState();
+
+    // A released roster retains its original deadline
+    // even if the next release schedule is changed.
+    if (released && currentWeekData?.cancellationDeadlineAt) {
+        const saved = parseCancellationDeadlineLocal(
+            currentWeekData.cancellationDeadlineAt
+        );
+
+        if (saved && saved <= gameStart) {
+            return {
+                deadline:saved,
+                source:currentWeekData.cancellationDeadlineSource
+            };
+        }
+
+        return null;
+    }
+
+
     return {
-        gameStart,
-        rosterRelease: null,
-        hoursUntilGame,
-        hoursUntilRosterRelease: null,
-        isLateCancelWindow: hoursUntilGame < cancellationCutoffHours
+        deadline:
+            parseCancellationDeadlineLocal(
+                currentGameReleaseOverride()?.at
+            ) || new Date(
+                gameStart.getTime() - 5 * 3600000
+            ),
+        source: rosterReleaseSchedule?.enabled
+            ? 'scheduled-release'
+            : 'legacy-cutoff'
     };
 }
+
+
+function getCancellationTimingStatus(
+    etNow = getCurrentETTime()
+) {
+    const gameStart = getGameStartEtDate();
+
+    const schedule = getScheduledCancellationDeadline(
+        gameStart
+    );
+
+    const deadline = schedule?.deadline || null;
+
+    const rosterRelease =
+        schedule?.source === 'scheduled-release'
+        ? deadline : null;
+
+    return {
+        gameStart,
+        deadline,
+        deadlineSource:schedule?.source || null,
+        rosterRelease,
+        hoursUntilGame:gameStart
+            ? (gameStart-etNow)/3600000 : null,
+        hoursUntilRosterRelease:rosterRelease
+            ? (rosterRelease-etNow)/3600000 : null,
+
+        // Close exactly at the deadline. Missing or
+        // invalid schedules fail closed.
+        isLateCancelWindow:
+            !deadline || etNow >= deadline
+    };
+}
+
+
+// BEGIN CANCELLATION DEADLINE NOTICE
+
+function buildCancellationDeadlineNotice(timing) {
+    if (!timing || !timing.gameStart ||
+        !Number.isFinite(timing.gameStart.getTime())) {
+        return null;
+    }
+
+    const deadline = timing.deadline;
+    if (!deadline) return null;
+
+    if (!Number.isFinite(deadline.getTime())) return null;
+
+    const label = new Intl.DateTimeFormat('en-US', {
+        weekday: 'long',
+        month: 'long',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true
+    }).format(deadline).replace(' at ', ' • ') + ' ET';
+
+    return {
+        label,
+        passed: !!timing.isLateCancelWindow,
+        source: timing.deadlineSource,
+        local: formatCancellationDeadlineLocal(deadline)
+    };
+}
+
+// END CANCELLATION DEADLINE NOTICE
 
 function appendCancellationLog(entry) {
     const normalized = {
@@ -4714,6 +5959,8 @@ function normalizePersistentAdminRatings(input = {}) {
 }
 
 function rememberPersistentAdminRating(player = {}, ratingValue) {
+    if (ratingValue == null || ratingValue === '') return false;
+
     const key = getPersistentRatingKeyForPlayer(player);
     const value = Number(ratingValue);
     if (!key || !Number.isFinite(value)) return false;
@@ -4974,7 +6221,13 @@ function rememberCurrentAdminRatings() {
     ];
 
     for (const player of activeEntries) {
-        const ratingValue = player?.adminRating ?? player?.finalRating ?? player?.rating;
+        if (!player) continue;
+
+        const ratingValue =
+            getPersistentAdminRating(player)
+            ?? player.adminRating;
+
+        if (ratingValue == null) continue;
         const before = JSON.stringify(normalizePersistentAdminRatings(persistentAdminRatings));
         if (rememberPersistentAdminRating(player, ratingValue)) {
             const after = JSON.stringify(normalizePersistentAdminRatings(persistentAdminRatings));
@@ -5156,13 +6409,20 @@ function normalizeSkillProfile(input = {}) {
     };
 }
 
+function roundAdminAdjustment(value) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric)
+        ? Math.round(numeric * 10) / 10
+        : 0;
+}
+
 function hydratePlayerRatingProfile(player = {}) {
     const fallbackRating = roundRating(player.rating ?? player.finalRating ?? player.derivedRating ?? 5);
     const savedPersistentRating = getPersistentAdminRating(player);
     const finalRating = roundRating(savedPersistentRating ?? player.adminRating ?? player.finalRating ?? player.rating ?? player.derivedRating ?? fallbackRating);
     const derivedRating = roundRating(player.derivedRating ?? finalRating);
     const adminRating = savedPersistentRating == null ? (player.adminRating == null ? null : roundRating(player.adminRating)) : roundRating(savedPersistentRating);
-    const adminAdjustment = roundRating(player.adminAdjustment ?? ((adminRating == null ? finalRating : adminRating) - derivedRating));
+    const adminAdjustment = roundAdminAdjustment(player.adminAdjustment ?? ((adminRating == null ? finalRating : adminRating) - derivedRating));
 
     return {
         ...player,
@@ -5286,6 +6546,37 @@ function syncCurrentWeekTeamsFromPlayers() {
     };
 }
 
+function chooseReleasedRosterTeam(player) {
+    const white = players.filter(
+        p => p !== player && p.team === 'White'
+    );
+    const dark = players.filter(
+        p => p !== player && p.team === 'Dark'
+    );
+
+    const count = player.isGoalie
+        ? countGoaliesOnTeam
+        : countSkatersOnTeam;
+
+    const whiteCount = count(white);
+    const darkCount = count(dark);
+
+    if (whiteCount < darkCount) return 'White';
+    if (darkCount < whiteCount) return 'Dark';
+
+    const whiteObjective = computeTeamBalanceObjective(
+        [...white, player], dark
+    );
+
+    const darkObjective = computeTeamBalanceObjective(
+        white, [...dark, player]
+    );
+
+    return whiteObjective <= darkObjective
+        ? 'White'
+        : 'Dark';
+}
+
 function rebalanceReleasedRoster(reason = 'roster-change') {
     if (!getEffectiveRosterReleasedState()) {
         syncCurrentWeekTeamsFromPlayers();
@@ -5294,17 +6585,21 @@ function rebalanceReleasedRoster(reason = 'roster-change') {
 
     rosterReleased = true;
     collectorPageEnabled = true;
-    const teams = generateFairTeams();
-    currentWeekData = {
-        ...(currentWeekData || {}),
-        releaseDate: currentWeekData?.releaseDate || new Date().toISOString(),
-        rosterReleaseTime: currentWeekData?.rosterReleaseTime || Date.now(),
-        whiteTeam: teams.whiteTeam,
-        darkTeam: teams.darkTeam,
-        lastRebalancedAt: new Date().toISOString(),
-        lastRebalanceReason: reason
+
+    // Preserve all existing White/Dark assignments.
+    // Assign only players without a valid team.
+    for (const player of players) {
+        if (player.team !== 'White' && player.team !== 'Dark') {
+            player.team = chooseReleasedRosterTeam(player);
+        }
+    }
+
+    syncCurrentWeekTeamsFromPlayers();
+
+    return {
+        whiteTeam: currentWeekData.whiteTeam,
+        darkTeam: currentWeekData.darkTeam
     };
-    return teams;
 }
 
 function isDuplicatePlayer(firstName, lastName, phone) {
@@ -5358,6 +6653,10 @@ function getPlayerProfileScore(player) {
 function getPlayerBalanceScore(player) {
     const profile = hydratePlayerRatingProfile(player);
     const finalRating = roundRating(profile.finalRating ?? profile.rating ?? 5);
+    if (profile.adminRating != null) {
+        return roundRating(profile.adminRating);
+    }
+
     const profileScore = getPlayerProfileScore(profile);
     return roundRating((finalRating * 0.75) + (profileScore * 0.25));
 }
@@ -5367,19 +6666,26 @@ function summarizeTeamMetrics(team = []) {
     const goalies = team.filter(p => p.isGoalie);
 
     const sumField = (arr, getter) => arr.reduce((sum, item) => sum + getter(hydratePlayerRatingProfile(item)), 0);
+    const sumSkill = (arr, field) => sumField(
+        arr,
+        profile => profile.adminRating != null
+            ? roundRating(profile.adminRating)
+            : profile[field]
+    );
+
     const goalieImpact = goalies.reduce((sum, goalie) => sum + (getPlayerBalanceScore(goalie) * 1.25), 0);
 
     return {
         skaterCount: skaters.length,
         totalBalance: sumField(skaters, p => getPlayerBalanceScore(p)) + goalieImpact,
-        skating: sumField(skaters, p => p.skatingRating),
-        puckSkills: sumField(skaters, p => p.puckSkillsRating),
-        hockeySense: sumField(skaters, p => p.hockeySenseRating),
-        conditioning: sumField(skaters, p => p.conditioningRating),
-        effort: sumField(skaters, p => p.effortRating),
-        passing: sumField(skaters, p => p.passingRating),
-        shooting: sumField(skaters, p => p.shootingRating),
-        speedBurst: sumField(skaters, p => p.speedBurstRating),
+        skating: sumSkill(skaters, 'skatingRating'),
+        puckSkills: sumSkill(skaters, 'puckSkillsRating'),
+        hockeySense: sumSkill(skaters, 'hockeySenseRating'),
+        conditioning: sumSkill(skaters, 'conditioningRating'),
+        effort: sumSkill(skaters, 'effortRating'),
+        passing: sumSkill(skaters, 'passingRating'),
+        shooting: sumSkill(skaters, 'shootingRating'),
+        speedBurst: sumSkill(skaters, 'speedBurstRating'),
         defenceCount: skaters.filter(p => ['defence','both','utility'].includes(String(p.positionPlayed || '').toLowerCase())).length,
         forwardCount: skaters.filter(p => ['forward','both','utility'].includes(String(p.positionPlayed || '').toLowerCase())).length,
         goalieImpact,
@@ -5730,9 +7036,9 @@ async function savePaymentReportSnapshot(triggerSource = 'manual') {
 
     try {
         const etTime = getCurrentETTime();
-        const weekInfo = getWeekNumber(etTime);
-        const activeWeek = currentWeekData && currentWeekData.weekNumber ? currentWeekData.weekNumber : weekInfo.week;
-        const activeYear = currentWeekData && currentWeekData.year ? currentWeekData.year : weekInfo.year;
+        const weekInfo = getHistoryWeekInfo();
+        const activeWeek = weekInfo.week;
+        const activeYear = weekInfo.year;
         const safeGameDate = gameDate || etTime.toISOString().split('T')[0];
         const reportName = buildBackupFileName({ date: etTime, reason: `payment-report-week-${activeWeek}`, ext: 'csv', includeSeconds: true });
         const csvContent = buildPaymentReportCsv();
@@ -5835,8 +7141,11 @@ async function deletePaymentReportById(reportId) {
     }
 }
 
-async function saveWeekHistory(year, weekNumber, whiteTeam, darkTeam) {
-    if (!pool) return;
+async function saveWeekHistory(
+    year, weekNumber, whiteTeam, darkTeam,
+    historyClient = pool, releaseGame = null
+) {
+    if (!historyClient) return;
 
     try {
         // Add payment info to team data before saving
@@ -5861,7 +7170,7 @@ async function saveWeekHistory(year, weekNumber, whiteTeam, darkTeam) {
             ? (darkTeam.reduce((sum, p) => sum + (parseFloat(p.rating) || 0), 0) / darkTeam.length).toFixed(1)
             : '0.0';
 
-        await pool.query(
+        const historyResult = await historyClient.query(
             `INSERT INTO history (week_number, year, release_date, game_location, game_time, game_date, white_team, dark_team, white_avg, dark_avg)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (year, week_number) DO UPDATE SET
@@ -5872,22 +7181,40 @@ async function saveWeekHistory(year, weekNumber, whiteTeam, darkTeam) {
                 white_team = EXCLUDED.white_team,
                 dark_team = EXCLUDED.dark_team,
                 white_avg = EXCLUDED.white_avg,
-                dark_avg = EXCLUDED.dark_avg`,
+                dark_avg = EXCLUDED.dark_avg
+             WHERE history.game_date
+                 IS NOT DISTINCT FROM EXCLUDED.game_date`,
             [
                 weekNumber,
                 year,
-                new Date(),
-                getCurrentRosterGameLocation(),
-                getCurrentRosterGameTime(),
-                getCurrentRosterGameDate(),
+                releaseGame?.releaseDate
+                    ? new Date(releaseGame.releaseDate)
+                    : new Date(),
+                releaseGame?.gameLocation ?? getCurrentRosterGameLocation(),
+                releaseGame?.gameTime ?? getCurrentRosterGameTime(),
+                releaseGame?.gameDate ?? getCurrentRosterGameDate(),
                 JSON.stringify(whiteTeamWithPayment),
                 JSON.stringify(darkTeamWithPayment),
                 whiteAvg,
                 darkAvg
             ]
         );
+        if (historyResult.rowCount !== 1) {
+            const conflict = new Error(
+                'History week already belongs to a different game date'
+            );
+
+            conflict.code = 'HISTORY_WEEK_CONFLICT';
+            throw conflict;
+        }
+
     } catch (err) {
         console.error('Error saving week history:', err);
+
+        if (
+            historyClient !== pool ||
+            err.code === 'HISTORY_WEEK_CONFLICT'
+        ) throw err;
     }
 }
 
@@ -5963,7 +7290,8 @@ async function deleteWeekHistory(year, weekNumber) {
 // --- ROUTES ---
 
 // Debug routes
-app.get('/api/debug-time', (req, res) => {
+registerPortalRoute('get', '/api/debug-time', (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Admin authentication required' });
     const now = new Date();
     const etTime = getCurrentETTime();
     const shouldLock = shouldBeLocked();
@@ -6013,9 +7341,10 @@ app.get('/api/debug-time', (req, res) => {
     });
 });
 
-app.get('/api/force-check', async (req, res) => {
+registerPortalRoute('get', '/api/force-check', async (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Admin authentication required' });
     const before = { rosterReleased, players: players.length, waitlist: waitlist.length, requirePlayerCode };
-    await runSchedulerTick();
+    await runSchedulerTickLocked();
     const result = checkAutoLock();
     res.json({ 
         message: 'Full Eastern-time scheduler check forced',
@@ -6055,7 +7384,7 @@ app.get('/history', (req, res) => {
     return sendPublic(res, 'history.html');
 });
 
-app.get('/api/rules', (req, res) => {
+registerPortalRoute('get', '/api/rules', (req, res) => {
     syncNoShowPolicyWithRules();
     res.json({
         rules: GAME_RULES,
@@ -6111,14 +7440,55 @@ function etPartsToIso(etParts) {
 
 function getSignupOpenMessageData() {
     const etNow = getCurrentETTime();
-    const nextOpenAt = (signupLockSchedule && signupLockSchedule.enabled && signupLockSchedule.end)
+    let nextOpenAt = (signupLockSchedule && signupLockSchedule.enabled && signupLockSchedule.end)
         ? getCurrentOrNextOccurrenceEtParts(signupLockSchedule.end, etNow)
         : null;
+    if (
+        upcomingGamePresetState.exactCycle ||
+        (
+            upcomingGamePresetState.resetUnlockAt &&
+            manualOverride &&
+            String(manualOverrideState || '').startsWith('reset-lock:')
+        )
+    ) {
+        const previousUnlock =
+            upcomingGamePresetState.resetUnlockAt;
+
+        const waitingForPreviousUnlock =
+            previousUnlock &&
+            manualOverride &&
+            String(manualOverrideState || '').startsWith('reset-lock:') &&
+            nowETMinuteKey(etNow) <
+                presetLocalMinuteKey(previousUnlock);
+
+        nextOpenAt = signupLockSchedule?.enabled
+            ? parseDatetimeLocalToETDate(
+                waitingForPreviousUnlock
+                    ? previousUnlock
+                    : signupLockEndAt
+            )
+            : null;
+    }
+
     const openLabel = nextOpenAt ? formatETDateTimeLong(nextOpenAt) : null;
 
-    const releaseAtParts = (rosterReleaseSchedule && rosterReleaseSchedule.enabled && rosterReleaseSchedule.at)
+    let releaseAtParts = (rosterReleaseSchedule && rosterReleaseSchedule.enabled && rosterReleaseSchedule.at)
         ? getCurrentOrNextOccurrenceEtParts(rosterReleaseSchedule.at, etNow)
         : null;
+    if (upcomingGamePresetState.exactCycle) {
+        releaseAtParts = rosterReleaseSchedule?.enabled
+            ? parseDatetimeLocalToETDate(rosterReleaseAt)
+            : null;
+    }
+
+    if (!getEffectiveRosterReleasedState()) {
+        releaseAtParts = rosterReleaseSchedule?.enabled
+            ? parseDatetimeLocalToETDate(
+                effectiveGameReleaseTarget()?.at || ''
+            )
+            : null;
+    }
+
     const rosterReleaseLabel = releaseAtParts ? formatETDateTimeLong(releaseAtParts) : null;
 
     const gameDayName = getGameDayName();
@@ -6229,7 +7599,7 @@ function buildPublicRosterPayload() {
     };
 }
 
-app.get('/api/status', (req, res) => {
+registerPortalRoute('get', '/api/status', (req, res) => {
     const lockStatus = checkAutoLock();
     const etTime = getCurrentETTime();
     const { week, year } = getWeekNumber(etTime);
@@ -6337,12 +7707,14 @@ app.get('/api/status', (req, res) => {
         scheduleMode,
         cancellationCutoffHours,
         cancellationDeadlineLine: NO_SHOW_POLICY_TEXT,
+        cancellationDeadlineNotice:
+            buildCancellationDeadlineNotice(cancellationTiming),
         cancellationAllowedNow,
         hoursUntilGame: cancellationTiming.hoursUntilGame
     });
 });
 
-app.get('/api/waitlist', (req, res) => {
+registerPortalRoute('get', '/api/waitlist', (req, res) => {
     // Waitlist view supports self-cancel, so include the id but keep private data hidden.
     const cancellationTiming = getCancellationTimingStatus();
     const cancellationAllowedNow = !cancellationTiming.isLateCancelWindow;
@@ -6368,7 +7740,7 @@ app.get('/api/waitlist', (req, res) => {
     });
 });
 
-app.get('/api/roster', (req, res) => {
+registerPortalRoute('get', '/api/roster', (req, res) => {
     const rosterPayload = buildPublicRosterPayload();
     if (!rosterPayload.released) {
         const signupMessageData = getSignupOpenMessageData();
@@ -6401,12 +7773,12 @@ app.get('/api/roster', (req, res) => {
 });
 
 // History API - Public (no payment data shown)
-app.get('/api/history', async (req, res) => {
+registerPortalRoute('get', '/api/history', async (req, res) => {
     const history = await getHistoryList();
     res.json({ history });
 });
 
-app.get('/api/history/:year/:week', async (req, res) => {
+registerPortalRoute('get', '/api/history/:year/:week', async (req, res) => {
     const { year, week } = req.params;
     const weekData = await getWeekHistory(parseInt(year), parseInt(week));
     
@@ -6431,7 +7803,7 @@ app.get('/api/history/:year/:week', async (req, res) => {
     }
 });
 
-app.delete('/api/admin/history/:year/:week', async (req, res) => {
+registerPortalRoute('delete', '/api/admin/history/:year/:week', async (req, res) => {
     const { password, sessionToken } = req.body;
     
     if (!isAuthorizedAdminRequest(req)) {
@@ -6459,7 +7831,7 @@ app.delete('/api/admin/history/:year/:week', async (req, res) => {
     }
 });
 
-app.post('/api/verify-code', verifyCodeLimiter, (req, res) => {
+registerPortalRoute('post', '/api/verify-code', verifyCodeLimiter, (req, res) => {
     refreshDynamicSignupCode();
     checkAutoLock();
     
@@ -6476,7 +7848,7 @@ app.post('/api/verify-code', verifyCodeLimiter, (req, res) => {
     }
 });
 
-app.post('/api/register-init', registrationLimiter, async (req, res) => {
+registerPortalRoute('post', '/api/register-init', registrationLimiter, async (req, res) => {
     refreshDynamicSignupCode();
     checkAutoLock();
 
@@ -6666,7 +8038,7 @@ app.post('/api/register-init', registrationLimiter, async (req, res) => {
     });
 });
 
-app.post('/api/register-final', async (req, res) => {
+registerPortalRoute('post', '/api/register-final', async (req, res) => {
     const { tempData, rulesAgreed } = req.body;
     
     if (!rulesAgreed) {
@@ -6685,6 +8057,13 @@ app.post('/api/register-final', async (req, res) => {
         return res.status(400).json({ error: "A player with this name or phone number is already registered." });
     }
     
+    // This route already holds the shared portal state lock.
+    if (remainingSkaterSpots <= 0) {
+        return res.status(409).json({
+            error: "The last available spot has been taken. Please restart registration to join the waitlist."
+        });
+    }
+
     const newPlayer = hydratePlayerRatingProfile({
         id: Date.now(),
         firstName: tempData.firstName,
@@ -6776,7 +8155,7 @@ async function withCancellationMutationLock(fn) {
     }
 }
 
-app.post('/api/cancel-registration', cancelRegistrationLimiter, async (req, res) => {
+registerPortalRoute('post', '/api/cancel-registration', cancelRegistrationLimiter, async (req, res) => {
     const { playerId, phone } = req.body;
 
     if (playerId === undefined || playerId === null || !phone) {
@@ -6831,7 +8210,7 @@ app.post('/api/cancel-registration', cancelRegistrationLimiter, async (req, res)
 
         if (isLateCancelWindow) {
             return res.status(403).json({
-                error: `Cancellation cutoff has passed. Players can cancel only until ${formatCancellationCutoffHours()} ${Number(formatCancellationCutoffHours()) === 1 ? 'hour' : 'hours'} before game time. Please contact the admin.`,
+                error: `Online cancellation is closed. Please contact the admin.`,
                 lateCancel: false,
                 cancellationAllowedNow: false,
                 policy: NO_SHOW_POLICY_TEXT,
@@ -6854,6 +8233,20 @@ app.post('/api/cancel-registration', cancelRegistrationLimiter, async (req, res)
                         const duplicateErr = new Error('Cancellation target is no longer on the roster.');
                         duplicateErr.code = 'ALREADY_CANCELLED';
                         throw duplicateErr;
+                    }
+
+                    if (
+                        getCancellationTimingStatus()
+                            .isLateCancelWindow
+                    ) {
+                        const deadlineError = new Error(
+                            'Online cancellation is closed.'
+                        );
+
+                        deadlineError.code =
+                            'CANCELLATION_DEADLINE_PASSED';
+
+                        throw deadlineError;
                     }
 
                     const livePlayer = players[livePlayerIndex];
@@ -6917,6 +8310,22 @@ app.post('/api/cancel-registration', cancelRegistrationLimiter, async (req, res)
                 if (err.code === 'PHONE_MISMATCH') {
                     return res.status(401).json({ error: "Phone number does not match registration." });
                 }
+                if (
+                    err.code ===
+                    'CANCELLATION_DEADLINE_PASSED'
+                ) {
+                    return res.status(403).json({
+                        error: 'Online cancellation is closed. Please contact the admin.',
+                        lateCancel: false,
+                        cancellationAllowedNow: false,
+                        policy: NO_SHOW_POLICY_TEXT,
+                        hoursUntilGame:
+                            getCancellationTimingStatus()
+                                .hoursUntilGame,
+                        spotsAvailable: remainingSkaterSpots
+                    });
+                }
+
                 console.error('Error cancelling registration:', err.message);
                 return res.status(500).json({ error: "Cancellation could not be saved safely. Please try again." });
             }
@@ -7002,81 +8411,339 @@ app.post('/api/cancel-registration', cancelRegistrationLimiter, async (req, res)
 
 // --- ADMIN API - FULL ACCESS TO ALL DATA ---
 
-app.post('/api/admin/check-session', (req, res) => {
+registerPortalRoute('post', '/api/admin/check-session', (req, res) => {
     const sessionToken = getAdminAuthToken(req);
     const decoded = decodeAdminSession(sessionToken);
-    const loggedIn = !!decoded && isValidAdminSession(sessionToken);
+    const jwtValid = !!decoded && isValidAdminSession(sessionToken);
+    const persistentValid = isValidPersistentAdminSession(req);
+
+    const persistentRenewed = persistentValid
+        ? renewPersistentAdminCookie(req, res)
+        : false;
+
+    const loggedIn = jwtValid || persistentValid;
     res.json({
         loggedIn,
-        expiresAt: loggedIn && decoded?.exp ? new Date(decoded.exp * 1000).toISOString() : null,
-        remember: !!decoded?.remember
+        persistent: persistentValid,
+        persistentRenewed,
+        expiresAt: jwtValid && decoded?.exp ? new Date(decoded.exp * 1000).toISOString() : null,
+        remember: persistentValid || (jwtValid && !!decoded?.remember)
     });
 });
 
-app.post('/api/admin/login', (req, res) => {
-    const { password, rememberMe } = req.body || {};
-
+registerPortalRoute('post', '/api/admin/login', (req, res, next) => authSecurity.check(req, res, next), (req, res) => {
+    const { password, rememberMe, mfaCode, trustMfaDevice, stayLoggedIn } = req.body || {};
+    const wantsPersistentSession = stayLoggedIn === true;
     if (!hasConfiguredAdminPassword()) {
-        return res.status(500).json({ success: false, error: 'ADMIN_PASSWORD is not configured on the server' });
+        return res.status(500).json({ success:false, error:'ADMIN_PASSWORD is not configured on the server' });
     }
-
     if (!isValidAdminPassword(password)) {
-        addAdminAuditEntry('login_failed', req, { reason: 'invalid_password' });
-        return res.status(401).json({ success: false, error: 'Invalid password' });
+        addAdminAuditEntry('login_failed',req,{reason:'invalid_password'});
+        return authSecurity.fail(req,res);
     }
-
+    if (adminMfa.enabled) {
+        const trusted=adminMfa.isTrusted(req);
+        if (!trusted && !mfaCode) {
+            return res.status(401).json({ success:false, mfaRequired:true,
+                error:'Enter your six-digit authenticator or recovery code.' });
+        }
+        if (!trusted) {
+            let valid=false;
+            try { valid=adminMfa.verify(mfaCode); }
+            catch(err) {console.error('MFA login error:',err.message);return res.status(500).json({error:'MFA verification unavailable.'});}
+            if (!valid) {
+                addAdminAuditEntry('mfa_failed',req);
+                return authSecurity.fail(req,res);
+            }
+            if (trustMfaDevice === true) {
+                try { adminMfa.trust(req,res); }
+                catch(err) {console.error('Could not trust MFA device:',err.message); /* login still requires verified MFA */}
+            }
+        }
+    }
+    if (wantsPersistentSession) {
+        if (!issuePersistentAdminSession(req, res)) {
+            return res.status(503).json({
+                success: false,
+                error: 'Persistent login could not be saved. Please try again.'
+            });
+        }
+        addAdminAuditEntry('persistent_session_created', req);
+    }
+    authSecurity.success(req);
     const sessionToken = createAdminSessionToken(rememberMe !== false);
     const decoded = decodeAdminSession(sessionToken);
-    addAdminAuditEntry('login_success', req, { rememberMe: rememberMe !== false, expiresAt: decoded?.exp ? new Date(decoded.exp * 1000).toISOString() : null });
-
+    addAdminAuditEntry('login_success',req,{ mfa:adminMfa.enabled, trustedDevice:adminMfa.isTrusted(req),
+        expiresAt: decoded?.exp ? new Date(decoded.exp*1000).toISOString() : null });
     res.json({
-        success: true,
-        sessionToken,
-        expiresInDays: rememberMe !== false ? ADMIN_REMEMBER_TOKEN_TTL_DAYS : null,
-        expiresInHours: rememberMe === false ? ADMIN_SESSION_TOKEN_TTL_HOURS : null,
-        expiresAt: decoded?.exp ? new Date(decoded.exp * 1000).toISOString() : null,
-        remember: rememberMe !== false
+        success:true,sessionToken,remember:rememberMe!==false,
+        expiresInDays:rememberMe!==false?ADMIN_REMEMBER_TOKEN_TTL_DAYS:null,
+        expiresInHours:rememberMe===false?ADMIN_SESSION_TOKEN_TTL_HOURS:null,
+        expiresAt:decoded?.exp ? new Date(decoded.exp*1000).toISOString():null
     });
 });
 
-app.post('/api/admin/logout', (req, res) => {
+// ADMIN-MFA-V1: optional TOTP enrollment; enabled only after administrator confirms a code.
+registerPortalRoute('get', '/api/admin/mfa/status', (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
+    return res.json(adminMfa.status());
+});
+registerPortalRoute('post', '/api/admin/mfa/setup', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
+    if (!isValidAdminPassword(req.body?.password)) return authSecurity.fail(req,res);
+    if (adminMfa.enabled) return res.status(409).json({error:'MFA is already enabled.'});
+    try {
+        const issuer = String(process.env.HOCKEY_MFA_ISSUER || process.env.LEAGUE_NAME || 'Phans Hockey Portal').slice(0,80);
+        const setup=adminMfa.beginSetup(issuer);
+        addAdminAuditEntry('mfa_setup_started',req);
+        return res.json({success:true, ...setup});
+    } catch(error) {console.error('MFA setup error:',error.message);return res.status(500).json({error:'Could not start MFA enrollment.'});}
+});
+registerPortalRoute('post', '/api/admin/mfa/confirm', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
+    try {
+        const codes=adminMfa.confirmSetup(req.body?.code);
+        if (!codes) return authSecurity.fail(req,res);
+        authSecurity.success(req);
+        // Invalidate old sessions after MFA enrollment. Next login must satisfy TOTP.
+        adminSessionState.logoutAllAfter=Math.floor(Date.now()/1000);
+        adminSessionState.revokedJtis={};
+        adminSessionState.persistentDevices={};
+        adminSessionState.persistentEnrollment=null;
+        if (!saveAdminSessionState()) {
+            return res.status(503).json({error:'MFA enabled, but session revocation could not be saved.'});
+        }
+        revokePersistentAdminSession(req,res);
+        addAdminAuditEntry('mfa_enabled',req);
+        return res.json({success:true,recoveryCodes:codes,message:'Save the recovery codes now. They are displayed only once.'});
+    } catch(error) {console.error('MFA confirmation error:',error.message);return res.status(500).json({error:'Could not enable MFA.'});}
+});
+registerPortalRoute('post', '/api/admin/mfa/revoke-devices', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
+    if (!isValidAdminPassword(req.body?.password) || !adminMfa.enabled || !adminMfa.verify(req.body?.code)) return authSecurity.fail(req,res);
+    adminMfa.revokeTrusted(res);
+    adminSessionState.logoutAllAfter=Math.floor(Date.now()/1000);
+    adminSessionState.revokedJtis={};
+    adminSessionState.persistentDevices={};
+    adminSessionState.persistentEnrollment=null;
+
+    if (!saveAdminSessionState()) {
+        return res.status(503).json({
+            error:'Trusted devices revoked, but administrator session revocation could not be saved.'
+        });
+    }
+
+    revokePersistentAdminSession(req,res);
+    authSecurity.success(req);
+    addAdminAuditEntry('mfa_trusted_devices_revoked',req);
+    return res.json({success:true,sessionsRevoked:true});
+});
+registerPortalRoute('post', '/api/admin/mfa/disable', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Unauthorized'});
+    if (!isValidAdminPassword(req.body?.password) || !adminMfa.enabled || !adminMfa.verify(req.body?.code)) return authSecurity.fail(req,res);
+    adminMfa.disable(res); authSecurity.success(req);
+    adminSessionState.logoutAllAfter=Math.floor(Date.now()/1000);
+    adminSessionState.revokedJtis={};
+    adminSessionState.persistentDevices={};
+    adminSessionState.persistentEnrollment=null;
+    if (!saveAdminSessionState()) {
+        return res.status(503).json({error:'MFA disabled, but session revocation could not be saved.'});
+    }
+    revokePersistentAdminSession(req,res);
+    addAdminAuditEntry('mfa_disabled',req);
+    return res.json({success:true});
+});
+
+// HOCKEY-IP-LOCK-TOGGLE-V1: per-portal, Admin-only; security setting stored in /state.
+registerPortalRoute('get', '/api/admin/security/ip-lock', (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Admin session required.'});
+    res.setHeader('Cache-Control','no-store');
+    return res.json({enabled:authSecurity.state.lockoutEnabled!==false,mfaEnabled:adminMfa.enabled});
+});
+registerPortalRoute('post', '/api/admin/security/ip-lock', (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Admin session required.'});
+    const {enabled,currentPassword,mfaCode} = req.body || {};
+    if (typeof enabled!=='boolean') return res.status(400).json({error:'Enabled must be true or false.'});
+    if (!isValidAdminPassword(currentPassword)) {
+        addAdminAuditEntry('ip_lock_change_denied',req,{reason:'invalid_password'});
+        return res.status(403).json({error:'Current Admin password is incorrect.'});
+    }
+    // Always require a fresh second factor when MFA is enrolled, including on trusted browsers.
+    if (adminMfa.enabled) {
+        let verified=false;
+        try { verified=adminMfa.verify(mfaCode); }
+        catch(e) {console.error('IP-lock MFA verification failed:',e.message);
+            return res.status(500).json({error:'MFA verification unavailable.'}); }
+        if (!verified) return res.status(403).json({error:'A fresh MFA or recovery code is required.'});
+    }
+    try {
+        authSecurity.setLockoutEnabled(enabled);
+        addAdminAuditEntry('ip_lock_setting_changed',req,{enabled});
+        res.setHeader('Cache-Control','no-store');
+        return res.json({success:true,enabled});
+    } catch(e) {
+        console.error('IP lockout setting save failed:',e.message);
+        return res.status(500).json({error:'Could not persist IP lockout setting.'});
+    }
+});
+
+// ADMIN-PASSWORD-ROTATION-V1: MFA required even if browser is trusted.
+registerPortalRoute('post', '/api/admin/security/change-admin-password', (req,res,next) => authSecurity.check(req,res,next), (req,res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({error:'Admin session required.'});
+    if (!adminMfa.enabled) return res.status(409).json({error:'Enable Admin MFA before changing the Admin password.'});
+    const {currentPassword,newPassword,confirmPassword,mfaCode}=req.body || {};
+    if (!validNewPassword(newPassword)) {
+        return res.status(400).json({error:'Use 12–128 characters, without leading/trailing spaces or control characters.'});
+    }
+    if (newPassword !== confirmPassword) return res.status(400).json({error:'New passwords do not match.'});
+    if (isValidAdminPassword(newPassword)) return res.status(400).json({error:'Choose a different Admin password.'});
+    if (!isValidAdminPassword(currentPassword)) {
+        addAdminAuditEntry('admin_password_change_failed',req,{reason:'invalid_current_password'});
+        return authSecurity.fail(req,res);
+    }
+    let verified=false;
+    try { verified=adminMfa.verify(mfaCode); }
+    catch(err) { console.error('Admin password MFA check failed:',err.message);
+        return res.status(500).json({error:'MFA verification unavailable.'}); }
+    if (!verified) {
+        addAdminAuditEntry('admin_password_change_failed',req,{reason:'invalid_mfa'});
+        return authSecurity.fail(req,res);
+    }
+    try {
+        // Revoke trusted browser tokens before rotating the credential. If rotation
+        // later fails, trust is still revoked but the previous password remains valid.
+        adminMfa.revokeTrusted(res);
+        const credentialVersion=adminPassword.rotate(newPassword);
+        // Password-version changes invalidate all existing JWTs and
+        // persistent browser credentials immediately.
+        adminSessionState.persistentDevices = {};
+        adminSessionState.persistentEnrollment = null;
+
+        if (!saveAdminSessionState()) {
+            console.error('Could not persist session cleanup after password rotation');
+            return res.status(503).json({
+                error: 'Password changed, but session cleanup could not be saved. Contact the administrator.'
+            });
+        }
+
+        // Clear this browser's persistent credential as well.
+        revokePersistentAdminSession(req, res);
+        authSecurity.success(req);
+        addAdminAuditEntry('admin_password_changed',req,{credentialVersion,trustedDevicesRevoked:true});
+        res.setHeader('Cache-Control','no-store');
+        return res.json({success:true,sessionsRevoked:true,trustedDevicesRevoked:true});
+    } catch(err) {
+        console.error('Admin password rotation error:',err.message);
+        return res.status(500).json({error:'Could not save new Admin credential. Please check server logs.'});
+    }
+});
+
+// Security: only a validated admin JWT may rotate goalie or payment passwords.
+registerPortalRoute('post', '/api/admin/security/change-role-password', (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Admin authentication required' });
+    const role = req.body?.role;
+    const password = req.body?.newPassword;
+    if (role !== 'goalie' && role !== 'payment') return res.status(400).json({ error: 'Only goalie and payment passwords can be changed here.' });
+    if (typeof password !== 'string' || password.length < 6 || password.length > 128 || password !== password.trim()) {
+        return res.status(400).json({ error: 'Password must contain 6–128 characters and no leading or trailing spaces.' });
+    }
+    try {
+        authSecurity.setRolePassword(role, password);
+        addAdminAuditEntry('role_password_changed', req, { role });
+        return res.json({ success: true, message: `${role} password changed. Previous ${role} sessions are no longer valid.` });
+    } catch (error) {
+        console.error('Could not persist changed role password:', error.message);
+        return res.status(500).json({ error: 'Could not save the new password. Try again.' });
+    }
+});
+
+registerPortalRoute('post', '/api/admin/logout', (req, res) => {
     const sessionToken = getAdminAuthToken(req);
     const decoded = decodeAdminSession(sessionToken);
-    if (decoded?.jti) {
+    if (decoded?.jti && isValidAdminSession(sessionToken)) {
         adminSessionState.revokedJtis[decoded.jti] = Number(decoded.exp || 0);
         pruneAdminSessionState();
-        saveAdminSessionState();
+
+        if (!saveAdminSessionState()) {
+            return res.status(503).json({
+                success: false,
+                error: 'Could not save administrator logout. Please try again.'
+            });
+        }
+    }
+    if (!revokePersistentAdminSession(req, res)) {
+        return res.status(503).json({
+            success: false,
+            error: 'Logout could not be saved. Please try again.'
+        });
     }
     addAdminAuditEntry('logout', req, {});
     res.json({ success: true });
 });
 
-app.post('/api/admin/logout-all', (req, res) => {
+registerPortalRoute('post', '/api/admin/logout-all', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
+    const previousSessionState = structuredClone(adminSessionState);
+
     adminSessionState.logoutAllAfter = Math.floor(Date.now() / 1000);
     adminSessionState.revokedJtis = {};
+    adminSessionState.persistentDevices = {};
+    adminSessionState.persistentEnrollment = null;
     pruneAdminSessionState();
-    saveAdminSessionState();
+
+    if (!saveAdminSessionState()) {
+        adminSessionState = previousSessionState;
+        return res.status(503).json({
+            success: false,
+            error: 'Could not save global logout. Please try again.'
+        });
+    }
+
+    revokePersistentAdminSession(req, res);
     addAdminAuditEntry('logout_all_devices', req, {});
-    res.json({ success: true, message: 'All other admin sessions have been logged out.' });
+    res.json({
+        success: true,
+        message: 'All administrator sessions have been logged out.'
+    });
 });
 
-app.get('/api/admin/session-info', (req, res) => {
+registerPortalRoute('get', '/api/admin/session-info', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
     const sessionToken = getAdminAuthToken(req);
-    const decoded = decodeAdminSession(sessionToken);
+    const jwtValid = isValidAdminSession(sessionToken);
+    const decoded = jwtValid ? decodeAdminSession(sessionToken) : null;
+
+    const persistentValid = isValidPersistentAdminSession(req);
+    const persistentToken = persistentValid ? getPersistentAdminCookie(req) : '';
+    const persistentDigest = persistentToken
+        ? crypto.createHash('sha256').update(persistentToken).digest('hex')
+        : '';
+    const persistentRecord = persistentDigest
+        ? adminSessionState.persistentDevices?.[persistentDigest]
+        : null;
+
+    const persistentExpiresAt = persistentRecord
+        ? Number(persistentRecord.renewedAt ?? persistentRecord.createdAt) + 400 * 24 * 60 * 60 * 1000
+        : null;
+
     res.json({
-        remember: !!decoded?.remember,
-        issuedAt: decoded?.iat ? new Date(decoded.iat * 1000).toISOString() : null,
-        expiresAt: decoded?.exp ? new Date(decoded.exp * 1000).toISOString() : null
+        remember: persistentValid || !!decoded?.remember,
+        persistent: persistentValid,
+        authenticationMethod: persistentValid ? 'persistent_cookie' : 'session_token',
+        issuedAt: persistentValid
+            ? new Date(Number(persistentRecord.createdAt)).toISOString()
+            : decoded?.iat ? new Date(decoded.iat * 1000).toISOString() : null,
+        expiresAt: persistentValid
+            ? new Date(persistentExpiresAt).toISOString()
+            : decoded?.exp ? new Date(decoded.exp * 1000).toISOString() : null
     });
 });
 
-app.get('/api/admin/audit-log', (req, res) => {
+registerPortalRoute('get', '/api/admin/audit-log', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
@@ -7090,7 +8757,7 @@ app.get('/api/admin/audit-log', (req, res) => {
 // ============================================
 
 // Get app settings (maintenance mode, title, etc.)
-app.post('/api/admin/app-settings', (req, res) => {
+registerPortalRoute('post', '/api/admin/app-settings', (req, res) => {
     const { sessionToken } = req.body;
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
@@ -7106,6 +8773,10 @@ app.post('/api/admin/app-settings', (req, res) => {
         rosterReleaseAnnouncementText,
         collectorPageEnabled,
         cancellationCutoffHours,
+        cancellationDeadlineNotice:
+            buildCancellationDeadlineNotice(
+                getCancellationTimingStatus()
+            ),
         noShowPolicyText: NO_SHOW_POLICY_TEXT,
         gameRules: GAME_RULES,
         selectedDayTime: gameTime,
@@ -7122,8 +8793,55 @@ app.post('/api/admin/app-settings', (req, res) => {
     });
 });
 
+// Add an arena independently of game scheduling.
+registerPortalRoute('post', '/api/admin/arena-options/add', async (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const arenaName = typeof req.body?.arenaName === 'string'
+        ? req.body.arenaName.trim()
+        : '';
+
+    if (!arenaName) {
+        return res.status(400).json({
+            error: 'Enter a valid arena name.'
+        });
+    }
+
+    try {
+        let alreadyExists = false;
+
+        await runProtectedMutation('update-app-settings', req, async () => {
+            alreadyExists = arenaOptions.some(
+                name => name.toLowerCase() === arenaName.toLowerCase()
+            );
+
+            if (!alreadyExists) {
+                arenaOptions = normalizeArenaOptions([
+                    ...arenaOptions,
+                    arenaName
+                ]);
+            }
+        }, { arenaName });
+
+        return res.json({
+            success: true,
+            alreadyExists,
+            arenaOptions,
+            gameLocation
+        });
+
+    } catch (err) {
+        console.error('Error adding arena:', err);
+        return res.status(500).json({
+            error: 'Failed to save arena.'
+        });
+    }
+});
+
 // Update app settings
-app.post('/api/admin/update-app-settings', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-app-settings', async (req, res) => {
     const { sessionToken, maintenanceMode: newMaintenance, customTitle: newTitle,
             announcementEnabled: newAnnouncementEnabled, announcementText: newAnnouncementText, announcementImages: newAnnouncementImages,
             rosterReleaseAnnouncementText: newRosterReleaseAnnouncementText, paymentEmail: newPaymentEmail, selectedDayTime, selectedArena, arenaOptions: newArenaOptions, gameDate: newGameDate,
@@ -7132,6 +8850,25 @@ app.post('/api/admin/update-app-settings', async (req, res) => {
 
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
+    }
+
+    const protectedSchedule =
+        hasProtectedPresetSchedule();
+
+    if (protectedSchedule && (
+        presetSettingChanged(selectedDayTime, gameTime) ||
+        presetSettingChanged(selectedArena, gameLocation) ||
+        presetSettingChanged(newGameDate, gameDate) ||
+        (
+            !rosterReleaseSchedule?.enabled &&
+            newCancellationCutoffHours !== undefined &&
+            Number(newCancellationCutoffHours) !==
+                cancellationCutoffHours
+        )
+    )) {
+        return res.status(409).json({
+            error: presetScheduleProtectionMessage()
+        });
     }
 
     try {
@@ -7146,7 +8883,11 @@ app.post('/api/admin/update-app-settings', async (req, res) => {
                 GAME_RULES = normalizeGameRules(newGameRules);
                 NO_SHOW_POLICY_TEXT = extractNoShowPolicyFromRules(GAME_RULES) || NO_SHOW_POLICY_TEXT;
             }
-            if (newCancellationCutoffHours !== undefined) {
+            if (
+                newCancellationCutoffHours !== undefined &&
+                !rosterReleaseSchedule?.enabled &&
+                !protectedSchedule
+            ) {
                 const previousDefault = DEFAULT_NO_SHOW_POLICY_TEXT;
                 cancellationCutoffHours = normalizeCancellationCutoffHours(newCancellationCutoffHours, cancellationCutoffHours);
                 DEFAULT_NO_SHOW_POLICY_TEXT = buildDefaultNoShowPolicyText();
@@ -7167,7 +8908,7 @@ app.post('/api/admin/update-app-settings', async (req, res) => {
             if (newArenaOptions !== undefined) {
                 arenaOptions = normalizeArenaOptions(newArenaOptions);
             }
-            if (selectedDayTime) {
+            if (selectedDayTime && !protectedSchedule) {
                 // Preserve this released game's day/time before changing Game Setup for next week.
                 if (getEffectiveRosterReleasedState() && currentWeekData) {
                     if (!String(currentWeekData.gameTime || '').trim()) currentWeekData.gameTime = gameTime;
@@ -7186,7 +8927,7 @@ app.post('/api/admin/update-app-settings', async (req, res) => {
                     lastExactRosterReleaseMinuteKey = rosterGuard.minuteKey;
                 }
             }
-            if (selectedArena) {
+            if (selectedArena && !protectedSchedule) {
                 // If this week's roster is already out, capture its current venue
                 // before changing the admin selection for the following week.
                 if (getEffectiveRosterReleasedState() && currentWeekData) {
@@ -7199,7 +8940,7 @@ app.post('/api/admin/update-app-settings', async (req, res) => {
                     arenaOptions = normalizeArenaOptions([...arenaOptions, gameLocation]);
                 }
             }
-            if (newGameDate) {
+            if (newGameDate && !protectedSchedule) {
                 gameDate = newGameDate;
                 if (canAutoRebuildSchedules()) {
                     buildAutoSchedulesFromGameTime(gameTime, gameDate);
@@ -7324,7 +9065,7 @@ function normalizeRegularGoalieEntryFromPlayer(player = {}) {
 }
 
 
-app.post('/api/admin/toggle-goalie-regular', async (req, res) => {
+registerPortalRoute('post', '/api/admin/toggle-goalie-regular', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         const playerId = Number(req.body.playerId);
@@ -7354,7 +9095,7 @@ app.post('/api/admin/toggle-goalie-regular', async (req, res) => {
     }
 });
 
-app.post('/api/admin/promote-player-to-regular', async (req, res) => {
+registerPortalRoute('post', '/api/admin/promote-player-to-regular', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7409,7 +9150,7 @@ app.post('/api/admin/promote-player-to-regular', async (req, res) => {
 
 
 
-app.post('/api/admin/toggle-player-regular', async (req, res) => {
+registerPortalRoute('post', '/api/admin/toggle-player-regular', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         const playerId = Number(req.body.playerId);
@@ -7440,7 +9181,7 @@ app.post('/api/admin/toggle-player-regular', async (req, res) => {
     }
 });
 
-app.post('/api/admin/remove-regular-player', async (req, res) => {
+registerPortalRoute('post', '/api/admin/remove-regular-player', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         const phone = String(req.body.phone || '').trim();
@@ -7458,7 +9199,7 @@ app.post('/api/admin/remove-regular-player', async (req, res) => {
 
 
 
-app.post('/api/admin/regular-skaters', (req, res) => {
+registerPortalRoute('post', '/api/admin/regular-skaters', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7466,7 +9207,7 @@ app.post('/api/admin/regular-skaters', (req, res) => {
     res.json({ success: true, regularSkatersByDay });
 });
 
-app.post('/api/admin/update-regular-skaters', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-regular-skaters', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         await runProtectedMutation('update-regular-skaters', req, async () => {
@@ -7479,7 +9220,7 @@ app.post('/api/admin/update-regular-skaters', async (req, res) => {
     }
 });
 
-app.post('/api/admin/auto-add-settings', (req, res) => {
+registerPortalRoute('post', '/api/admin/auto-add-settings', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7492,7 +9233,7 @@ app.post('/api/admin/auto-add-settings', (req, res) => {
     });
 });
 
-app.post('/api/admin/update-protected-players', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-protected-players', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         await runProtectedMutation('update-protected-players', req, async () => {
@@ -7505,7 +9246,7 @@ app.post('/api/admin/update-protected-players', async (req, res) => {
     }
 });
 
-app.post('/api/admin/update-regular-goalies', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-regular-goalies', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         await runProtectedMutation('update-regular-goalies', req, async () => {
@@ -7518,7 +9259,7 @@ app.post('/api/admin/update-regular-goalies', async (req, res) => {
     }
 });
 
-app.post('/api/admin/remove-protected-player', async (req, res) => {
+registerPortalRoute('post', '/api/admin/remove-protected-player', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         const phone = String(req.body.phone || '').trim();
@@ -7534,7 +9275,7 @@ app.post('/api/admin/remove-protected-player', async (req, res) => {
     }
 });
 
-app.post('/api/admin/remove-regular-goalie', async (req, res) => {
+registerPortalRoute('post', '/api/admin/remove-regular-goalie', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         const phone = String(req.body.phone || '').trim();
@@ -7552,17 +9293,33 @@ app.post('/api/admin/remove-regular-goalie', async (req, res) => {
 
 
 // Add backup goalie to roster
-app.post('/api/admin/add-backup-goalie', async (req, res) => {
+registerPortalRoute('post', '/api/admin/add-backup-goalie', async (req, res) => {
     const { sessionToken, goalieIndex } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     if (goalieIndex < 0 || goalieIndex >= BACKUP_GOALIES.length) return res.status(400).json({ error: "Invalid goalie selection" });
+    if (!isGoalieSpotsAvailable()) {
+        return res.status(409).json({
+            error: 'All goalie positions are occupied.'
+        });
+    }
     const backupGoalie = BACKUP_GOALIES[goalieIndex];
     const normalizedPhone = backupGoalie.phone.replace(/\D/g, '');
     const exists = players.find(p => p.phone.replace(/\D/g, '') === normalizedPhone);
     if (exists) return res.status(400).json({ error: "This goalie is already registered" });
     const newGoalie = { id: Date.now(), firstName: backupGoalie.firstName, lastName: backupGoalie.lastName, phone: backupGoalie.phone, paymentMethod: "N/A", paid: true, paidAmount: 0, paymentStatus: 'paid', rating: backupGoalie.rating, isGoalie: true, team: null, registeredAt: new Date().toISOString(), rulesAgreed: true };
     try {
-        await runProtectedMutation('add-backup-goalie', req, async () => { players.push(newGoalie); }, { goalieIndex, playerId: newGoalie.id });
+        await runProtectedMutation('add-backup-goalie', req, async () => {
+            const released = getEffectiveRosterReleasedState();
+            if (released) {
+                newGoalie.lateAddedAfterRelease = true;
+                newGoalie.isLateAddition = true;
+                newGoalie.subbedInAt = new Date().toISOString();
+            }
+            players.push(newGoalie);
+            if (released) {
+                rebalanceReleasedRoster('backup-goalie-added');
+            }
+        }, { goalieIndex, playerId: newGoalie.id });
         res.json({ success: true, goalie: newGoalie, message: `${backupGoalie.firstName} ${backupGoalie.lastName} added as substitute goalie` });
     } catch (err) {
         console.error('Error adding backup goalie:', err);
@@ -7573,7 +9330,7 @@ app.post('/api/admin/add-backup-goalie', async (req, res) => {
 // END NEW ADMIN ENDPOINTS
 
 // ADMIN ONLY: Get full player data with payment AND rating info
-app.post('/api/admin/players-full', (req, res) => {
+registerPortalRoute('post', '/api/admin/players-full', (req, res) => {
     const { sessionToken } = req.body;
     
     if (!isAuthorizedAdminRequest(req)) {
@@ -7629,7 +9386,7 @@ app.post('/api/admin/players-full', (req, res) => {
 
 
 // ADMIN ONLY: Download live signup backup JSON
-app.post('/api/admin/clear-cancellations', async (req, res) => {
+registerPortalRoute('post', '/api/admin/clear-cancellations', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
     try {
         await runProtectedMutation('clear-cancellations', req, async () => { cancelledRegistrations = []; });
@@ -7718,7 +9475,7 @@ async function replacePortalHistoryFromBackup(historyRows = []) {
 
 // Read-only change marker for the admin's optional device backup reminder.
 // A SHA-256 digest avoids exposing player data in the status response.
-app.post('/api/admin/backup-change-status', (req, res) => {
+registerPortalRoute('post', '/api/admin/backup-change-status', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Unauthorized' });
     try {
         const crypto = require('crypto');
@@ -7732,7 +9489,7 @@ app.post('/api/admin/backup-change-status', (req, res) => {
     }
 });
 
-app.post('/api/admin/download-backup', async (req, res) => {
+registerPortalRoute('post', '/api/admin/download-backup', async (req, res) => {
     const { sessionToken } = req.body || {};
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -7784,7 +9541,7 @@ app.post('/api/admin/download-backup', async (req, res) => {
 
 
 
-app.post('/api/admin/snapshots/create', async (req, res) => {
+registerPortalRoute('post', '/api/admin/snapshots/create', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7806,7 +9563,7 @@ app.post('/api/admin/snapshots/create', async (req, res) => {
     }
 });
 
-app.get('/api/admin/snapshots', async (req, res) => {
+registerPortalRoute('get', '/api/admin/snapshots', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7841,7 +9598,7 @@ app.get('/api/admin/snapshots', async (req, res) => {
     }
 });
 
-app.get('/api/admin/snapshots/preview', async (req, res) => {
+registerPortalRoute('get', '/api/admin/snapshots/preview', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7861,7 +9618,7 @@ app.get('/api/admin/snapshots/preview', async (req, res) => {
     }
 });
 
-app.post('/api/admin/snapshots/restore', async (req, res) => {
+registerPortalRoute('post', '/api/admin/snapshots/restore', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7883,7 +9640,7 @@ app.post('/api/admin/snapshots/restore', async (req, res) => {
     }
 });
 
-app.get('/api/admin/restore-latest-backup-preview', async (req, res) => {
+registerPortalRoute('get', '/api/admin/restore-latest-backup-preview', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7902,7 +9659,7 @@ app.get('/api/admin/restore-latest-backup-preview', async (req, res) => {
 });
 
 
-app.post('/api/admin/restore-latest-backup', async (req, res) => {
+registerPortalRoute('post', '/api/admin/restore-latest-backup', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -7926,7 +9683,7 @@ app.post('/api/admin/restore-latest-backup', async (req, res) => {
 });
 
 // ADMIN ONLY: Safer restore players and waitlist from a previously downloaded backup JSON
-app.post('/api/admin/restore-backup', async (req, res) => {
+registerPortalRoute('post', '/api/admin/restore-backup', async (req, res) => {
     const {
         sessionToken,
         backupData,
@@ -8061,13 +9818,14 @@ app.post('/api/admin/restore-backup', async (req, res) => {
             historyRestoreResult = await replacePortalHistoryFromBackup(backupData.historyRows);
         }
 
-        // Persist using existing save helper if available
-        try {
-            if (typeof saveData === 'function') {
-                await saveData('restore-portal-backup');
-            }
-        } catch (saveErr) {
-            console.error('Restore completed in memory but saveData failed:', saveErr);
+        // Migration fix: a failed database save must not be reported as a successful restore.
+        const saveResult = await saveData('restore-portal-backup', { forcePersist: true });
+        if (!saveResult || !saveResult.ok) {
+            console.error('Restore database persistence failed:', saveResult?.error || 'unknown error');
+            return res.status(500).json({
+                error: 'Restore was not fully persisted; do not use this staging portal until repaired.',
+                code: 'RESTORE_PERSISTENCE_FAILED'
+            });
         }
 
         try {
@@ -8110,7 +9868,7 @@ app.post('/api/admin/restore-backup', async (req, res) => {
 });
 
 // Backward-compatible admin players endpoint
-app.post('/api/admin/players', (req, res) => {
+registerPortalRoute('post', '/api/admin/players', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized" });
     }
@@ -8151,7 +9909,7 @@ app.post('/api/admin/players', (req, res) => {
     });
 });
 
-app.post('/api/admin/settings', (req, res) => {
+registerPortalRoute('post', '/api/admin/settings', (req, res) => {
     const { password, sessionToken } = req.body;
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).send("Unauthorized");
@@ -8189,15 +9947,1230 @@ app.post('/api/admin/settings', (req, res) => {
                 defaultSignupCode: getDynamicSignupCode(),
         weeklyDefaultSignupCodes,
         cancellationCutoffHours,
+        cancellationDeadlineNotice:
+            buildCancellationDeadlineNotice(
+                getCancellationTimingStatus()
+            ),
         noShowPolicyText: NO_SHOW_POLICY_TEXT,
         portalDefaults: PORTAL_DEFAULTS,
         portalSettingsWarnings
     });
 });
 
-app.post('/api/admin/update-details', async (req, res) => {
+
+// --- UPCOMING GAME PRESETS ---
+
+function isValidPresetDate(value) {
+    if (typeof value !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+
+    const date = new Date(value + 'T00:00:00Z');
+
+    return Number.isFinite(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value;
+}
+
+function getRegularPresetSettings() {
+    const { active, regular } = upcomingGamePresetState;
+
+    return {
+        gameLocation: active && regular &&
+            gameLocation === active.gameLocation
+            ? regular.gameLocation
+            : gameLocation,
+        gameTime: active && regular &&
+            gameTime === active.gameTime
+            ? regular.gameTime
+            : gameTime
+    };
+}
+
+
+
+
+// BEGIN DYNAMIC PRESET SCHEDULE CALCULATOR
+
+function buildDynamicPresetSchedule(
+    dateValue,
+    parsedTime,
+    cutoffHours = 5
+) {
+    cutoffHours = 5;
+
+    const date = parsePresetCalendarDate(dateValue);
+
+    if (!date || !parsedTime ||
+        date.getUTCDay() !== parsedTime.dayIndex ||
+        !Number.isInteger(parsedTime.hour24) ||
+        parsedTime.hour24 < 0 ||
+        parsedTime.hour24 > 23 ||
+        !Number.isInteger(parsedTime.minute) ||
+        parsedTime.minute < 0 ||
+        parsedTime.minute > 59 ||
+        !Number.isFinite(cutoffHours) ||
+        cutoffHours < 0 ||
+        cutoffHours > 72) {
+        return null;
+    }
+
+    // Eastern wall-clock arithmetic, consistent with
+    // the existing local schedule representation.
+    const game = Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        parsedTime.hour24,
+        parsedTime.minute
+    );
+
+    const atOffset = minutes =>
+        new Date(game + minutes * 60000)
+            .toISOString().slice(0, 16);
+
+    return {
+        gameAt: atOffset(0),
+        cancellationDeadlineAt: atOffset(-cutoffHours * 60),
+        signupLockStartAt: atOffset(-240),
+        rosterReleaseAt: atOffset(-240),
+        signupLockEndAt: atOffset(120),
+        resetWeekAt: atOffset(120)
+    };
+}
+
+// END DYNAMIC PRESET SCHEDULE CALCULATOR
+
+// BEGIN PRESET SCHEDULE PLANNER
+
+function planPresetSchedules(
+    dateValue,
+    parsedTime,
+    regular,
+    cutoffHours,
+    previousResetAt = null
+) {
+    const defaults = buildDynamicPresetSchedule(
+        dateValue, parsedTime, cutoffHours
+    );
+
+    if (!defaults || !regular) {
+        return { ok: false, error: 'Invalid game or regular schedules' };
+    }
+
+    const game = Date.parse(defaults.gameAt + ':00Z');
+    const previous = previousResetAt
+        ? Date.parse(previousResetAt + ':00Z')
+        : null;
+
+    if (previousResetAt && !Number.isFinite(previous)) {
+        return { ok: false, error: 'Invalid previous reset target' };
+    }
+
+    const day = 86400000;
+    const minute = 60000;
+    const midnight = Date.parse(dateValue + 'T00:00:00Z');
+
+    const validPoint = point =>
+        point &&
+        Number.isInteger(point.dow) &&
+        point.dow >= 0 && point.dow <= 6 &&
+        Number.isInteger(point.hour) &&
+        point.hour >= 0 && point.hour <= 23 &&
+        Number.isInteger(point.minute) &&
+        point.minute >= 0 && point.minute <= 59;
+
+    const pointAt = (point, direction) => {
+        if (!validPoint(point)) return null;
+
+        const offset = direction === 'before'
+            ? -((parsedTime.dayIndex - point.dow + 7) % 7)
+            : ((point.dow - parsedTime.dayIndex + 7) % 7);
+
+        return midnight + offset * day +
+            (point.hour * 60 + point.minute) * minute;
+    };
+
+    const format = value => Number.isFinite(value)
+        ? new Date(value).toISOString().slice(0, 16)
+        : '';
+
+    const parse = value => Date.parse(value + ':00Z');
+
+    const pointFromTime = value => {
+        if (!Number.isFinite(value)) return null;
+        const d = new Date(value);
+        return {
+            dow: d.getUTCDay(),
+            hour: d.getUTCHours(),
+            minute: d.getUTCMinutes()
+        };
+    };
+
+    const adjusted = [];
+
+    const releaseEnabled = !!regular.rosterReleaseSchedule?.enabled;
+    const resetEnabled = !!regular.resetWeekSchedule?.enabled;
+    const lockEnabled = !!regular.signupLockSchedule?.enabled;
+
+    let release = pointAt(
+        regular.rosterReleaseSchedule?.at, 'before'
+    );
+
+    let reset = pointAt(
+        regular.resetWeekSchedule?.at, 'after'
+    );
+
+    let lockStart = pointAt(
+        regular.signupLockSchedule?.start, 'before'
+    );
+
+    let lockEnd = null;
+
+    if (Number.isFinite(lockStart) &&
+        validPoint(regular.signupLockSchedule?.end)) {
+
+        const end = regular.signupLockSchedule.end;
+
+        const startDate = new Date(lockStart);
+        const startMinute =
+            startDate.getUTCDay() * 1440 +
+            startDate.getUTCHours() * 60 +
+            startDate.getUTCMinutes();
+
+        const endMinute =
+            end.dow * 1440 + end.hour * 60 + end.minute;
+
+        const duration =
+            (endMinute - startMinute + 10080) % 10080;
+
+        if (duration > 0) {
+            lockEnd = lockStart + duration * minute;
+        }
+    }
+
+    const regularTime =
+        parseGameTimeStringLoose(regular.gameTime);
+
+    const regularGame = regularTime &&
+        regularTime.dayIndex === parsedTime.dayIndex
+        ? midnight +
+            (regularTime.hour24 * 60 +
+             regularTime.minute) * minute
+        : null;
+
+    const lockFollowsGame =
+        lockEnabled &&
+        Number.isFinite(regularGame) &&
+        lockStart === regularGame;
+
+
+
+    const target = game - 5 * 3600000;
+
+    if (release !== target) {
+        adjusted.push('rosterRelease');
+    }
+
+    release = target;
+
+    // Preserve a compatible weekly reset.
+    if (resetEnabled &&
+        (!Number.isFinite(reset) || reset <= game)) {
+
+        reset = parse(defaults.resetWeekAt);
+        adjusted.push('weeklyReset');
+    }
+
+
+    if (lockEnabled) {
+        if (!Number.isFinite(lockStart) ||
+            !Number.isFinite(lockEnd) ||
+            lockEnd <= lockStart) {
+
+            return {
+                ok: false,
+                error: 'Invalid regular registration lock window'
+            };
+        }
+
+        if (lockFollowsGame) {
+            if (lockStart !== game) {
+                adjusted.push('registrationLock');
+            }
+
+            lockStart = game;
+
+        } else if (previous !== null) {
+            while (lockEnd <= previous) {
+                lockStart += 7 * day;
+                lockEnd += 7 * day;
+            }
+        }
+    }
+
+    // Never permit the next game or roster release to occur
+    // before the preceding weekly reset has completed.
+    if (previous !== null &&
+        (game <= previous ||
+         (releaseEnabled && release <= previous))) {
+
+        return {
+            ok: false,
+            error: 'Insufficient time after previous weekly reset'
+        };
+    }
+
+    if (releaseEnabled && !(release < game)) {
+        return {
+            ok: false,
+            error: 'Roster release must precede game'
+        };
+    }
+
+    if (resetEnabled && !(reset > game)) {
+        return {
+            ok: false,
+            error: 'Weekly reset must follow game'
+        };
+    }
+
+    if (lockEnabled &&
+        !(lockEnd > lockStart)) {
+
+        return {
+            ok: false,
+            error: 'Invalid registration lock window'
+        };
+    }
+
+    return {
+        ok: true,
+        adjusted,
+        gameAt: defaults.gameAt,
+        cancellationDeadlineAt: releaseEnabled
+            ? format(release)
+            : defaults.cancellationDeadlineAt,
+
+        signupLockStartAt: format(lockStart),
+        signupLockEndAt: format(lockEnd),
+        rosterReleaseAt: format(release),
+        resetWeekAt: format(reset),
+
+        signupLockSchedule: {
+            enabled: lockEnabled,
+            start: pointFromTime(lockStart),
+            end: pointFromTime(lockEnd)
+        },
+
+        rosterReleaseSchedule: {
+            enabled: releaseEnabled,
+            at: pointFromTime(release)
+        },
+
+        resetWeekSchedule: {
+            enabled: resetEnabled,
+            at: pointFromTime(reset)
+        }
+    };
+}
+
+// END PRESET SCHEDULE PLANNER
+
+// BEGIN PRESET SCHEDULE INTEGRATION
+
+
+function planRescheduledGame(
+    slotDate,
+    actualDate,
+    parsedTime,
+    regular,
+    cutoffHours,
+    previousResetAt = null,
+    previousUnlockAt = null
+) {
+    const fail = error => ({ ok: false, error });
+
+    const slot = parsePresetCalendarDate(slotDate);
+    const actual = parsePresetCalendarDate(actualDate);
+    const regularTime =
+        parseGameTimeStringLoose(regular?.gameTime);
+
+    if (!slot || !actual || !regularTime || !parsedTime) {
+        return fail('Invalid regular or rescheduled game date');
+    }
+
+    if (slot.getUTCDay() !== regularTime.dayIndex) {
+        return fail('Original date must match regular league weekday');
+    }
+
+    if (actual.getUTCDay() !== parsedTime.dayIndex) {
+        return fail('New game date and weekday do not match');
+    }
+
+    const DAY = 86400000;
+    const MINUTE = 60000;
+
+    const movedDays =
+        (actual.getTime() - slot.getTime()) / DAY;
+
+    if (Math.abs(movedDays) > 6) {
+        return fail('Game must remain within six days of its original date');
+    }
+
+    if (!regular.resetWeekSchedule?.enabled) {
+        return fail('Automatic weekly reset must be enabled');
+    }
+
+    const base = planPresetSchedules(
+        slotDate,
+        regularTime,
+        regular,
+        cutoffHours
+    );
+
+    if (!base.ok) return base;
+
+    const parse = value => {
+        if (
+            typeof value !== 'string' ||
+            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)
+        ) return NaN;
+
+        const ms = Date.parse(value + ':00Z');
+
+        return Number.isFinite(ms) &&
+            new Date(ms).toISOString().slice(0,16) === value
+            ? ms
+            : NaN;
+    };
+
+    const format = value =>
+        Number.isFinite(value)
+            ? new Date(value).toISOString().slice(0,16)
+            : '';
+
+    const point = value => {
+        if (!Number.isFinite(value)) return null;
+
+        const d = new Date(value);
+
+        return {
+            dow: d.getUTCDay(),
+            hour: d.getUTCHours(),
+            minute: d.getUTCMinutes()
+        };
+    };
+
+    const previousReset = previousResetAt
+        ? parse(previousResetAt)
+        : null;
+
+    const previousUnlock = previousUnlockAt
+        ? parse(previousUnlockAt)
+        : null;
+
+    if (
+        (previousResetAt && !Number.isFinite(previousReset)) ||
+        (previousUnlockAt && !Number.isFinite(previousUnlock))
+    ) {
+        return fail('Invalid preceding game schedule');
+    }
+
+    const defaults = buildDynamicPresetSchedule(
+        actualDate,
+        parsedTime,
+        cutoffHours
+    );
+
+    if (!defaults) return fail('Invalid rescheduled game time');
+
+    const game = parse(defaults.gameAt);
+
+    const releaseEnabled =
+        !!regular.rosterReleaseSchedule?.enabled;
+
+    const lockEnabled =
+        !!regular.signupLockSchedule?.enabled;
+
+    const adjusted = [];
+
+    let release;
+    let reset;
+    let lockStart;
+    let lockEnd;
+
+    if (movedDays === 0) {
+        // Preserve existing same-weekday scheduling behaviour.
+        const existing = planPresetSchedules(
+            actualDate,
+            parsedTime,
+            regular,
+            cutoffHours,
+            previousResetAt
+        );
+
+        if (!existing.ok) return existing;
+
+        release = parse(existing.rosterReleaseAt);
+        reset = parse(existing.resetWeekAt);
+        lockStart = parse(existing.signupLockStartAt);
+        lockEnd = parse(existing.signupLockEndAt);
+
+        adjusted.push(...existing.adjusted);
+
+    } else {
+        const baseGame = parse(base.gameAt);
+        const baseRelease = parse(base.rosterReleaseAt);
+        const baseReset = parse(base.resetWeekAt);
+        const baseLockStart = parse(base.signupLockStartAt);
+        const baseLockEnd = parse(base.signupLockEndAt);
+
+        // Preserve the original release-to-game interval.
+        release = game - 5 * 3600000;
+
+        // Preserve the original registration lock relationship.
+        lockStart = game + (baseLockStart - baseGame);
+
+        // Keep the original reset when it still follows the game.
+        reset = baseReset;
+
+        if (!(reset > game)) {
+            reset = game + (baseReset - baseGame);
+            adjusted.push('weeklyReset');
+        }
+
+        // Preserve the regular reopening date where compatible.
+        lockEnd = baseLockEnd;
+
+        if (lockEnabled) {
+            const originalUnlockAfterReset =
+                baseLockEnd >= baseReset;
+
+            if (
+                lockEnd <= game ||
+                lockEnd <= lockStart ||
+                (originalUnlockAfterReset && lockEnd < reset)
+            ) {
+                lockEnd = originalUnlockAfterReset
+                    ? reset + (baseLockEnd - baseReset)
+                    : game + (baseLockEnd - baseGame);
+
+                adjusted.push('registrationUnlock');
+            }
+        }
+
+        adjusted.push('gameDate');
+
+        if (releaseEnabled) adjusted.push('rosterRelease');
+        if (lockEnabled) adjusted.push('registrationLock');
+    }
+
+    if (!(reset > game)) {
+        return fail('Weekly reset must follow the game');
+    }
+
+    if (releaseEnabled && !(release < game)) {
+        return fail('Roster release must precede the game');
+    }
+
+    if (lockEnabled && !(lockEnd > lockStart)) {
+        return fail('Invalid registration lock window');
+    }
+
+    if (lockEnabled && lockEnd - lockStart >= 7 * DAY) {
+        return fail('Registration lock cannot span a full weekly cycle');
+    }
+
+    const readyAfter = Math.max(
+        previousReset ?? -Infinity,
+        previousUnlock ?? -Infinity
+    );
+
+    if (game <= readyAfter) {
+        return fail('Game overlaps the preceding weekly cycle');
+    }
+
+    if (releaseEnabled && release <= readyAfter) {
+        return fail('Roster release overlaps the preceding weekly cycle');
+    }
+
+    if (lockEnabled && lockStart <= readyAfter) {
+        return fail('Registration lock overlaps the preceding weekly cycle');
+    }
+
+    return {
+        ok: true,
+        slotDate,
+        gameDate: actualDate,
+        movedDays,
+        adjusted: [...new Set(adjusted)],
+
+        gameAt: defaults.gameAt,
+        cancellationDeadlineAt: releaseEnabled
+            ? format(release)
+            : defaults.cancellationDeadlineAt,
+
+        rosterReleaseAt: format(release),
+        signupLockStartAt: format(lockStart),
+        signupLockEndAt: format(lockEnd),
+        resetWeekAt: format(reset),
+
+        rosterReleaseSchedule: {
+            enabled: releaseEnabled,
+            at: point(release)
+        },
+
+        signupLockSchedule: {
+            enabled: lockEnabled,
+            start: point(lockStart),
+            end: point(lockEnd)
+        },
+
+        resetWeekSchedule: {
+            enabled: true,
+            at: point(reset)
+        }
+    };
+}
+
+
+function captureRegularPresetSchedules() {
+    return JSON.parse(JSON.stringify({
+        gameTime: getRegularPresetSettings().gameTime,
+        scheduleMode,
+        signupLockSchedule,
+        rosterReleaseSchedule,
+        resetWeekSchedule
+    }));
+}
+
+function presetEtLocalString(etDate) {
+    return new Date(Date.UTC(
+        etDate.getFullYear(),
+        etDate.getMonth(),
+        etDate.getDate(),
+        etDate.getHours(),
+        etDate.getMinutes()
+    )).toISOString().slice(0,16);
+}
+
+function applyPlannedPresetSchedules(plan, regular, temporary) {
+    if (!plan?.ok) {
+        throw new Error('Cannot apply invalid preset schedule');
+    }
+
+    signupLockSchedule = plan.signupLockSchedule;
+    rosterReleaseSchedule = plan.rosterReleaseSchedule;
+    resetWeekSchedule = plan.resetWeekSchedule;
+
+    signupLockStartAt = plan.signupLockStartAt;
+    signupLockEndAt = plan.signupLockEndAt;
+    rosterReleaseAt = plan.rosterReleaseAt;
+    resetWeekAt = plan.resetWeekAt;
+
+    scheduleMode = temporary || plan.adjusted.length
+        ? 'manual'
+        : regular.scheduleMode;
+
+    upcomingGamePresetState.regularSchedules =
+        temporary || plan.adjusted.length > 0
+        ? JSON.parse(JSON.stringify(regular))
+        : null;
+}
+
+function getPresetResetUnlockKey(
+    completedDate,
+    completedTime,
+    oldLock,
+    etNow
+) {
+    if (!oldLock?.enabled || !oldLock.end) return null;
+
+    const parsed = parseGameTimeStringLoose(completedTime);
+    const date = parsePresetCalendarDate(completedDate);
+    const end = oldLock.end;
+
+    if (!parsed || !date ||
+        date.getUTCDay() !== parsed.dayIndex) return null;
+
+    if (!Number.isInteger(end.dow) ||
+        end.dow < 0 || end.dow > 6 ||
+        !Number.isInteger(end.hour) ||
+        end.hour < 0 || end.hour > 23 ||
+        !Number.isInteger(end.minute) ||
+        end.minute < 0 || end.minute > 59) return null;
+
+    const base = date.getTime();
+
+    const game = base +
+        (parsed.hour24 * 60 + parsed.minute) * 60000;
+
+    let unlock = base +
+        ((end.dow - parsed.dayIndex + 7) % 7) * 86400000 +
+        (end.hour * 60 + end.minute) * 60000;
+
+    if (unlock < game) unlock += 7 * 86400000;
+
+    const now = Date.parse(presetEtLocalString(etNow) + ':00Z');
+
+    return Number(new Date(Math.max(unlock, now))
+        .toISOString().slice(0,16).replace(/\D/g, ''));
+}
+
+// END PRESET SCHEDULE INTEGRATION
+
+
+
+
+// BEGIN EXACT PRESET SCHEDULE VALIDATION
+
+function getExactPresetTransitionConflict(
+    nextDate,
+    parsedTime,
+    completedResetAt,
+    nextReleaseAt,
+    releaseEnabled
+) {
+    const date = parsePresetCalendarDate(nextDate);
+
+    if (!date || !parsedTime ||
+        date.getUTCDay() !== parsedTime.dayIndex) {
+        return 'Invalid next game date or time';
+    }
+
+    const toMinute = value => {
+        if (typeof value !== 'string' ||
+            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) {
+            return NaN;
+        }
+
+        const timestamp = Date.parse(value + ':00Z');
+
+        if (!Number.isFinite(timestamp) ||
+            new Date(timestamp).toISOString().slice(0,16) !== value) {
+            return NaN;
+        }
+
+        return timestamp / 60000;
+    };
+
+    const gameMinute = Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+        parsedTime.hour24,
+        parsedTime.minute
+    ) / 60000;
+
+    const completedReset = toMinute(completedResetAt);
+
+    if (!Number.isFinite(completedReset)) {
+        return 'Invalid saved weekly reset target';
+    }
+
+    const nextReset = completedReset + 7 * 24 * 60;
+
+    if (completedReset >= gameMinute) {
+        return 'Next game must be after the current weekly reset';
+    }
+
+    if (nextReset <= gameMinute) {
+        return 'Next weekly reset must be after the preset game';
+    }
+
+    if (releaseEnabled) {
+        const release = toMinute(nextReleaseAt);
+
+        if (!Number.isFinite(release)) {
+            return 'Invalid saved roster release target';
+        }
+
+        if (release <= completedReset) {
+            return 'Next roster release must be after the current reset';
+        }
+
+        if (release >= gameMinute) {
+            return 'Next roster release must be before the preset game';
+        }
+    }
+
+    return '';
+}
+
+// END EXACT PRESET SCHEDULE VALIDATION
+
+
+function getGamePresetTimeConflict(selectedTime) {
+    const parsed = parseGameTimeStringLoose(selectedTime);
+
+    if (!parsed) return 'Invalid game time';
+
+    if (!resetWeekSchedule?.enabled || !resetWeekSchedule.at) {
+        return 'Automatic weekly reset must be enabled';
+    }
+
+    return '';
+}
+
+
+function validateUpcomingPresetSequence(
+    currentSlot,
+    currentResetAt,
+    currentUnlockAt,
+    regular,
+    presets,
+    cutoffHours
+) {
+    const fail = error => ({ ok: false, error });
+
+    const current = parsePresetCalendarDate(currentSlot);
+
+    const regularTime =
+        parseGameTimeStringLoose(regular?.gameTime);
+
+    if (!current || !regularTime ||
+        current.getUTCDay() !== regularTime.dayIndex) {
+        return fail('Invalid current league slot');
+    }
+
+    if (!regular.resetWeekSchedule?.enabled) {
+        return fail('Automatic weekly reset must be enabled');
+    }
+
+    const validLocal = value => {
+        if (
+            typeof value !== 'string' ||
+            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)
+        ) return false;
+
+        const ms = Date.parse(value + ':00Z');
+
+        return Number.isFinite(ms) &&
+            new Date(ms).toISOString().slice(0,16) === value;
+    };
+
+    if (!validLocal(currentResetAt)) {
+        return fail('Invalid current weekly reset target');
+    }
+
+    if (currentUnlockAt && !validLocal(currentUnlockAt)) {
+        return fail('Invalid current registration reopening target');
+    }
+
+    const WEEK = 7 * 86400000;
+    const currentMs = current.getTime();
+
+    const scheduled = new Map();
+
+    // Include regular weeks adjacent to each preset.
+    // This avoids iterating through years of empty weeks.
+
+    const slots = new Set([
+        currentMs + WEEK,
+        currentMs + 2 * WEEK
+    ]);
+
+    for (const p of presets) {
+        if (p.status !== 'scheduled') continue;
+
+        const date = parsePresetCalendarDate(p.slotDate);
+
+        if (
+            !date ||
+            date.getTime() <= currentMs ||
+            date.getUTCDay() !== regularTime.dayIndex
+        ) {
+            return fail('Invalid future league slot: ' + p.slotDate);
+        }
+
+        if (
+            !['game','venue'].includes(p.kind) ||
+            p.cancelled
+        ) {
+            return fail('Unsupported game preset');
+        }
+
+        const ms = date.getTime();
+
+        if (scheduled.has(ms)) {
+            return fail('Duplicate preset: ' + p.slotDate);
+        }
+
+        scheduled.set(ms,p);
+
+        for (let offset = -2; offset <= 2; offset++) {
+            const adjacent = ms + offset * WEEK;
+
+            if (adjacent > currentMs) {
+                slots.add(adjacent);
+            }
+        }
+    }
+
+    let previousReset = currentResetAt;
+    let previousUnlock = currentUnlockAt || null;
+
+    const plans = [];
+
+    for (const ms of [...slots].sort((a,b)=>a-b)) {
+        const slot = new Date(ms).toISOString().slice(0,10);
+
+        const preset = scheduled.get(ms);
+
+        const actualDate = preset?.gameDate || slot;
+
+        const selectedTime = preset?.kind === 'game'
+            ? preset.gameTime
+            : regular.gameTime;
+
+        const plan = planRescheduledGame(
+            slot,
+            actualDate,
+            parseGameTimeStringLoose(selectedTime),
+            regular,
+            cutoffHours,
+            previousReset,
+            previousUnlock
+        );
+
+        if (!plan.ok) {
+            return fail(slot + ': ' + plan.error);
+        }
+
+        plans.push(plan);
+
+        previousReset = plan.resetWeekAt;
+
+        previousUnlock = plan.signupLockSchedule?.enabled
+            ? plan.signupLockEndAt
+            : null;
+    }
+
+    return { ok:true, plans };
+}
+
+function validateGamePresetChanges(presets) {
+    const etNow = getCurrentETTime();
+
+    const regular =
+        upcomingGamePresetState.regularSchedules ||
+        captureRegularPresetSchedules();
+
+    const schedule =
+        getDynamicScheduleDatetimeLocalValues(etNow);
+
+    const unlockAt =
+        getCurrentPresetCycleUnlockAt(etNow);
+
+    if (signupLockSchedule?.enabled && !unlockAt) {
+        return {
+            ok:false,
+            error:'Current registration reopening target is missing'
+        };
+    }
+
+    const nowAt = presetEtLocalString(etNow);
+
+    const readyAfter = schedule.resetWeekAt > nowAt
+        ? schedule.resetWeekAt
+        : nowAt;
+
+    return validateUpcomingPresetSequence(
+        getCurrentLeagueSlotDate(),
+        readyAfter,
+        unlockAt,
+        regular,
+        presets,
+        cancellationCutoffHours
+    );
+}
+
+
+
+function hasProtectedPresetSchedule() {
+    return !!(
+        upcomingGamePresetState.active ||
+        upcomingGamePresetState.exactCycle ||
+        upcomingGamePresetState.presets.some(
+            p => p.status === 'scheduled'
+        )
+    );
+}
+
+function presetSettingChanged(requested,current) {
+    if (
+        requested === undefined ||
+        requested === null ||
+        String(requested).trim() === ''
+    ) {
+        return false;
+    }
+
+    return String(requested).trim() !==
+        String(current ?? '').trim();
+}
+
+function presetScheduleProtectionMessage() {
+    return 'Game dates, times, arenas and schedules are protected ' +
+        'while a game preset is pending or active. ' +
+        'Use Upcoming Game Presets to manage future games.';
+}
+
+
+function getUpcomingPresetResponse() {
+    return {
+        success: true,
+        regular: getRegularPresetSettings(),
+        active: upcomingGamePresetState.active,
+        presets: [...upcomingGamePresetState.presets]
+            .sort((a, b) => a.slotDate.localeCompare(b.slotDate)),
+        gameDate,
+        currentSlot: getCurrentLeagueSlotDate(),
+        arenaOptions,
+        dayTimeOptions: DAY_TIME_OPTIONS
+    };
+}
+
+registerPortalRoute('post', '/api/admin/game-presets', async (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({ error: 'Unauthorized' });
+    }
+
+    const body = req.body || {};
+    const action = body.action || 'list';
+
+    if (action === 'list') {
+        return res.json(getUpcomingPresetResponse());
+    }
+
+    if (!pool) {
+        return res.status(503).json({
+            error: 'Database unavailable'
+        });
+    }
+
+    if (!['save', 'delete', 'preview'].includes(action)) {
+        return res.status(400).json({
+            error: 'Invalid preset action'
+        });
+    }
+
+    const slotDate = String(body.slotDate || '').trim();
+
+    if (!isValidPresetDate(slotDate)) {
+        return res.status(400).json({
+            error: 'Invalid scheduled game date'
+        });
+    }
+
+    const existing = upcomingGamePresetState.presets.find(
+        p => p.slotDate === slotDate
+    );
+
+    if (existing && existing.status !== 'scheduled') {
+        return res.status(409).json({
+            error: 'Previously applied presets cannot be changed'
+        });
+    }
+
+    try {
+        if (action === 'delete') {
+            if (!existing) {
+                return res.status(404).json({
+                    error: 'Preset not found'
+                });
+            }
+
+            const remainingPresets =
+                upcomingGamePresetState.presets.filter(
+                    p => p.slotDate !== slotDate
+                );
+
+            const validation =
+                validateGamePresetChanges(remainingPresets);
+
+            if (!validation.ok) {
+                return res.status(409).json({
+                    error:validation.error
+                });
+            }
+
+            await runProtectedMutation('delete-game-preset', req, async () => {
+                upcomingGamePresetState = {
+                    ...upcomingGamePresetState,
+                    presets: upcomingGamePresetState.presets.filter(
+                        p => p.slotDate !== slotDate
+                    )
+                };
+            }, { slotDate });
+
+            return res.json(getUpcomingPresetResponse());
+        }
+
+        const regular = getRegularPresetSettings();
+        const actualDate = String(body.gameDate || slotDate).trim();
+        let selectedTime = String(
+            body.gameTime || regular.gameTime
+        ).trim();
+        const selectedLocation = String(
+            body.gameLocation || regular.gameLocation
+        ).trim();
+
+        const currentSlot = upcomingGamePresetState.active?.slotDate || gameDate;
+
+        if (!isValidPresetDate(actualDate) ||
+            slotDate <= currentSlot ||
+            actualDate <= gameDate) {
+            return res.status(400).json({
+                error: 'Presets must be for a future game'
+            });
+        }
+
+        if (body.cancelled === true) {
+            return res.status(400).json({
+                error: 'Game cancellation presets are not supported'
+            });
+        }
+
+        if (actualDate !== slotDate && !body.gameTime) {
+            const regularClock =
+                parseGameTimeStringLoose(regular.gameTime);
+
+            const movedDate =
+                parsePresetCalendarDate(actualDate);
+
+            if (!regularClock || !movedDate) {
+                return res.status(400).json({
+                    error:'Invalid rescheduled game date'
+                });
+            }
+
+            selectedTime =
+                INDEX_TO_DAY_NAME[movedDate.getUTCDay()] +
+                ' ' +
+                (((regularClock.hour24 + 11) % 12) + 1) +
+                ':' +
+                String(regularClock.minute).padStart(2,'0') +
+                ' ' +
+                (regularClock.hour24 >= 12 ? 'PM' : 'AM');
+        }
+
+        if (body.gameTime || actualDate !== slotDate) {
+            const conflict = getGamePresetTimeConflict(selectedTime);
+            if (conflict) {
+                return res.status(400).json({ error: conflict });
+            }
+        }
+
+        const parsed = parseGameTimeStringLoose(selectedTime);
+        const regularTime = parseGameTimeStringLoose(regular.gameTime);
+
+        if (!regularTime ||
+            new Date(slotDate + 'T00:00:00Z').getUTCDay() !== regularTime.dayIndex) {
+            return res.status(400).json({
+                error: 'Select a regular weekly game date'
+            });
+        }
+
+        if (!parsed ||
+            new Date(actualDate + 'T00:00:00Z').getUTCDay() !== parsed.dayIndex) {
+            return res.status(400).json({
+                error: 'Game date and selected weekday must match'
+            });
+        }
+
+        if (!selectedLocation || selectedLocation.length > 250) {
+            return res.status(400).json({
+                error: 'Invalid game location'
+            });
+        }
+
+        const timestamp = new Date().toISOString();
+
+        const preset = {
+            kind: (body.gameTime || actualDate !== slotDate)
+                ? 'game'
+                : 'venue',
+            slotDate,
+            gameDate: actualDate,
+            gameTime: selectedTime,
+            gameLocation: selectedLocation,
+            cancelled: body.cancelled === true,
+            status: 'scheduled',
+            createdAt: existing?.createdAt || timestamp,
+            updatedAt: timestamp
+        };
+
+        const proposedPresets = [
+            ...upcomingGamePresetState.presets.filter(
+                p => p.slotDate !== slotDate
+            ),
+            preset
+        ];
+
+        const validation =
+            validateGamePresetChanges(proposedPresets);
+
+        if (!validation.ok) {
+            return res.status(409).json({
+                error:validation.error
+            });
+        }
+
+        if (action === 'preview') {
+            const preview = validation.plans.find(
+                p => p.slotDate === slotDate
+            );
+
+            if (!preview) {
+                return res.status(400).json({
+                    error: 'Unable to calculate schedule preview'
+                });
+            }
+
+            return res.json({
+                ...getUpcomingPresetResponse(),
+                preview
+            });
+        }
+
+        await runProtectedMutation('save-game-preset', req, async () => {
+            upcomingGamePresetState = {
+                ...upcomingGamePresetState,
+                presets: [
+                    ...upcomingGamePresetState.presets.filter(
+                        p => p.slotDate !== slotDate
+                    ),
+                    preset
+                ]
+            };
+        }, { slotDate });
+
+        return res.json(getUpcomingPresetResponse());
+
+    } catch (err) {
+        console.error('[GAME PRESETS]', err);
+        return res.status(500).json({
+            error: 'Failed to save game preset safely'
+        });
+    }
+});
+
+registerPortalRoute('post', '/api/admin/update-details', async (req, res) => {
     const { password, sessionToken, location, time, date } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
+    const protectedSchedule =
+        hasProtectedPresetSchedule();
+
+    if (protectedSchedule && (
+        presetSettingChanged(location, gameLocation) ||
+        presetSettingChanged(time, gameTime) ||
+        presetSettingChanged(date, gameDate)
+    )) {
+        return res.status(409).json({
+            error: presetScheduleProtectionMessage()
+        });
+    }
+
     try {
         await runProtectedMutation('update-details', req, async () => {
             if (getEffectiveRosterReleasedState() && currentWeekData) {
@@ -8205,9 +11178,9 @@ app.post('/api/admin/update-details', async (req, res) => {
                 if (!String(currentWeekData.gameTime || '').trim()) currentWeekData.gameTime = gameTime;
                 if (!String(currentWeekData.gameDate || '').trim()) currentWeekData.gameDate = gameDate;
             }
-            if (location && location.trim().length > 0) gameLocation = location.trim();
-            if (time && time.trim().length > 0) gameTime = time.trim();
-            if (date && date.trim().length > 0) gameDate = date.trim();
+            if (!protectedSchedule && location && location.trim().length > 0) gameLocation = location.trim();
+            if (!protectedSchedule && time && time.trim().length > 0) gameTime = time.trim();
+            if (!protectedSchedule && date && date.trim().length > 0) gameDate = date.trim();
         }, { location, time, date });
     } catch (err) {
         return res.status(500).json({ error: 'Failed to save game details safely' });
@@ -8217,7 +11190,7 @@ app.post('/api/admin/update-details', async (req, res) => {
 
 
 
-app.post('/api/admin/update-weekly-default-codes', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-weekly-default-codes', async (req, res) => {
     const { weeklyCodes } = req.body || {};
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -8245,7 +11218,7 @@ app.post('/api/admin/update-weekly-default-codes', async (req, res) => {
     try {
         await runProtectedMutation('update-weekly-default-codes', req, async () => {
             weeklyDefaultSignupCodes = normalized;
-            editableDefaultSignupCode = normalized[String(getGameDayName() || '').toLowerCase()] || DEFAULT_SIGNUP_CODE;
+            editableDefaultSignupCode = normalized[String(getLeagueDayName() || '').toLowerCase()] || DEFAULT_SIGNUP_CODE;
             playerSignupCode = getDynamicSignupCode();
         }, { weeklyDefaultSignupCodes: normalized });
     } catch (err) {
@@ -8263,7 +11236,7 @@ app.post('/api/admin/update-weekly-default-codes', async (req, res) => {
 });
 
 
-app.post('/api/admin/update-default-code', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-default-code', async (req, res) => {
     const { newCode } = req.body || {};
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -8294,7 +11267,7 @@ app.post('/api/admin/update-default-code', async (req, res) => {
     });
 });
 
-app.post('/api/admin/update-code', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-code', async (req, res) => {
     const { password, sessionToken, newCode } = req.body;
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -8323,7 +11296,7 @@ app.post('/api/admin/update-code', async (req, res) => {
     });
 });
 
-app.post('/api/admin/clear-code-override', async (req, res) => {
+registerPortalRoute('post', '/api/admin/clear-code-override', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: "Unauthorized - invalid session" });
     }
@@ -8346,12 +11319,150 @@ app.post('/api/admin/clear-code-override', async (req, res) => {
     });
 });
 
-app.post('/api/admin/update-schedules', async (req, res) => {
+
+registerPortalRoute(
+    'post',
+    '/api/admin/roster-release-override',
+    async (req,res) => {
+
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({
+            error:'Unauthorized'
+        });
+    }
+
+    if (!pool) {
+        return res.status(503).json({
+            error:'Database unavailable'
+        });
+    }
+
+    const body = req.body || {};
+
+    if (body.gameDate !== gameDate ||
+        body.gameTime !== gameTime) {
+        return res.status(409).json({
+            error:'Game changed. Refresh and try again.'
+        });
+    }
+
+    if (getEffectiveRosterReleasedState()) {
+        return res.status(409).json({
+            error:'Roster already released.'
+        });
+    }
+
+    const now = getCurrentETTime();
+    const gameStart = getGameStartEtDate();
+    const existing = getScheduledCancellationDeadline(gameStart);
+    const defaults = fiveHourReleaseTarget(gameDate,gameTime);
+
+    if (!defaults || !gameStart || !existing?.deadline ||
+        now >= existing.deadline) {
+        return res.status(409).json({
+            error:'Existing cancellation deadline has passed.'
+        });
+    }
+
+    const restoring = body.restoreDefault === true;
+
+    const at = restoring
+        ? defaults.at
+        : body.rosterReleaseAt;
+
+    if (typeof at !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(at)) {
+        return res.status(400).json({
+            error:'Select a valid release date and time.'
+        });
+    }
+
+    const parsed = new Date(at + ':00Z');
+
+    const deadline = parseCancellationDeadlineLocal(at);
+
+    if (!Number.isFinite(parsed.getTime()) ||
+        parsed.toISOString().slice(0,16) !== at ||
+        !deadline ||
+        deadline <= now ||
+        deadline >= gameStart) {
+        return res.status(400).json({
+            error:'Release must be in the future and before the game.'
+        });
+    }
+
+    const previousUnlock = parseCancellationDeadlineLocal(
+        upcomingGamePresetState.resetUnlockAt
+    );
+
+    if (previousUnlock && deadline <= previousUnlock) {
+        return res.status(400).json({
+            error:'Release must follow registration reopening.'
+        });
+    }
+
+    try {
+        await runProtectedMutation(
+            'update-schedules',req,async()=>{
+
+            const next = {
+                ...rosterReleaseSchedule
+            };
+
+            if (restoring || at === defaults.at) {
+                delete next.currentGameOverride;
+            } else {
+                next.currentGameOverride = {
+                    gameDate,
+                    gameTime,
+                    at
+                };
+            }
+
+            rosterReleaseSchedule = next;
+
+            synchronizeFiveHourRosterRelease();
+
+            lastExactRosterReleaseRunAt = '';
+            lastExactRosterReleaseMinuteKey = '';
+
+        }, {
+            rosterReleaseAt:at,
+            gameDate,
+            restoreDefault:restoring
+        });
+
+        return res.json({
+            success:true,
+            rosterReleaseAt,
+            rosterReleaseSchedule,
+            cancellationDeadlineAt:rosterReleaseAt
+        });
+
+    } catch (err) {
+        console.error('Release override save failed:',err);
+
+        return res.status(500).json({
+            error:'Failed to save release time safely.'
+        });
+    }
+});
+
+registerPortalRoute('post', '/api/admin/update-schedules', async (req, res) => {
         const body = req.body || {};
-    const { password, sessionToken, signupLockEnabled, signupLockStart, signupLockEnd, rosterReleaseEnabled, rosterReleaseAt: rosterReleaseAtInput, resetWeekEnabled, resetWeekAt: resetWeekAtInput } = body;
+    const { password, sessionToken, signupLockEnabled, signupLockStart, signupLockEnd, rosterReleaseEnabled, resetWeekEnabled, resetWeekAt: resetWeekAtInput } = body;
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).send("Unauthorized");
     }
+
+    if (hasProtectedPresetSchedule()) {
+        return res.status(409).json({
+            error: presetScheduleProtectionMessage()
+        });
+    }
+
+    const rosterReleaseAtInput =
+        fiveHourReleaseTarget(gameDate,gameTime)?.at || '';
 
     const validationError = validateScheduleInputs({
         signupLockEnabled: !!signupLockEnabled,
@@ -8368,6 +11479,10 @@ app.post('/api/admin/update-schedules', async (req, res) => {
 
     try {
         await runProtectedMutation('update-schedules', req, async () => {
+            upcomingGamePresetState.regularSchedules = null;
+            upcomingGamePresetState.resetUnlock = null;
+            upcomingGamePresetState.resetUnlockAt = null;
+            upcomingGamePresetState.exactCycle = false;
             scheduleMode = 'manual';
             signupLockStartAt = signupLockStart || '';
             signupLockEndAt = signupLockEnd || '';
@@ -8425,7 +11540,7 @@ app.post('/api/admin/update-schedules', async (req, res) => {
     });
 });
 
-app.post('/api/admin/toggle-code', async (req, res) => {
+registerPortalRoute('post', '/api/admin/toggle-code', async (req, res) => {
     const { password, sessionToken } = req.body;
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).send("Unauthorized");
@@ -8451,7 +11566,7 @@ app.post('/api/admin/toggle-code', async (req, res) => {
     });
 });
 
-app.post('/api/admin/reset-schedule', async (req, res) => {
+registerPortalRoute('post', '/api/admin/reset-schedule', async (req, res) => {
     const { password, sessionToken } = req.body;
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).send("Unauthorized");
@@ -8492,7 +11607,7 @@ app.post('/api/admin/reset-schedule', async (req, res) => {
     });
 });
 
-app.post('/api/admin/toggle-waitlist-bypass', async (req, res) => {
+registerPortalRoute('post', '/api/admin/toggle-waitlist-bypass', async (req, res) => {
     const { waitlistId, bypassAutoPromote } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
 
@@ -8516,7 +11631,7 @@ app.post('/api/admin/toggle-waitlist-bypass', async (req, res) => {
     return res.json({ success: true, waitlistId, bypassAutoPromote: nextValue });
 });
 
-app.post('/api/admin/swap-released-roster-waitlist', async (req, res) => {
+registerPortalRoute('post', '/api/admin/swap-released-roster-waitlist', async (req, res) => {
     const { rosterPlayerId, waitlistId } = req.body || {};
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     if (!getEffectiveRosterReleasedState()) return res.status(409).json({ error: "Roster must be released before swapping players." });
@@ -8588,7 +11703,7 @@ app.post('/api/admin/swap-released-roster-waitlist', async (req, res) => {
     });
 });
 
-app.post('/api/admin/add-waitlist-to-released-roster-no-rebalance', async (req, res) => {
+registerPortalRoute('post', '/api/admin/add-waitlist-to-released-roster-no-rebalance', async (req, res) => {
     const { waitlistId, assignTeam } = req.body || {};
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     if (!getEffectiveRosterReleasedState()) return res.status(409).json({ error: "Roster must be released before adding a waitlist player directly." });
@@ -8625,7 +11740,7 @@ app.post('/api/admin/add-waitlist-to-released-roster-no-rebalance', async (req, 
     return res.json({ success: true, player: newPlayer, team, rebalanced: false });
 });
 
-app.post('/api/admin/promote-waitlist', async (req, res) => {
+registerPortalRoute('post', '/api/admin/promote-waitlist', async (req, res) => {
     const { password, sessionToken, waitlistId, assignTeam } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     const index = waitlist.findIndex(p => String(p.id) === String(waitlistId));
@@ -8633,10 +11748,11 @@ app.post('/api/admin/promote-waitlist', async (req, res) => {
 
     const requestedTeam = assignTeam === 'White' || assignTeam === 'Dark' ? assignTeam : null;
     const player = waitlist[index];
-    const teamForPromotion = rosterReleased ? requestedTeam : null;
+    const releasedForPromotion = getEffectiveRosterReleasedState();
+    const teamForPromotion = releasedForPromotion ? requestedTeam : null;
     const newPlayer = buildPromotedRosterPlayer(player, teamForPromotion, {
-        promotedFromWaitlist: !!rosterReleased,
-        lateAddedAfterRelease: !!rosterReleased,
+        promotedFromWaitlist: releasedForPromotion,
+        lateAddedAfterRelease: releasedForPromotion,
         subbedInAt: new Date().toISOString()
     });
 
@@ -8645,7 +11761,7 @@ app.post('/api/admin/promote-waitlist', async (req, res) => {
             waitlist.splice(index, 1);
             players.push(newPlayer);
             if (!player.isGoalie) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1);
-            if (rosterReleased) {
+            if (releasedForPromotion) {
                 rebalanceReleasedRoster('admin-promote-waitlist');
             }
         }, { waitlistId, promotedPlayerId: newPlayer.id, assignTeam: teamForPromotion });
@@ -8653,10 +11769,10 @@ app.post('/api/admin/promote-waitlist', async (req, res) => {
         console.error('Error promoting player:', err);
         return res.status(500).json({ error: "Failed to promote waitlist player safely" });
     }
-    res.json({ success: true, player: newPlayer, spots: remainingSkaterSpots, override: remainingSkaterSpots <= 0 && !player.isGoalie, assignTeam: teamForPromotion, rosterReleased });
+    res.json({ success: true, player: newPlayer, spots: remainingSkaterSpots, override: remainingSkaterSpots <= 0 && !player.isGoalie, assignTeam: newPlayer.team, rosterReleased });
 });
 
-app.post('/api/admin/remove-waitlist', async (req, res) => {
+registerPortalRoute('post', '/api/admin/remove-waitlist', async (req, res) => {
     const { password, sessionToken, waitlistId } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     const index = waitlist.findIndex(p => String(p.id) === String(waitlistId));
@@ -8674,7 +11790,7 @@ app.post('/api/admin/remove-waitlist', async (req, res) => {
     res.json({ success: true });
 });
 
-app.post('/api/admin/add-player', async (req, res) => {
+registerPortalRoute('post', '/api/admin/add-player', async (req, res) => {
     const { password, sessionToken, firstName, lastName, nickname, phone, paymentMethod, piaDate, rating, isGoalie, toWaitlist, assignTeam } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     if (!firstName || !lastName || !phone || !rating) return res.status(400).json({ error: "First name, last name, phone, and rating required" });
@@ -8689,8 +11805,8 @@ app.post('/api/admin/add-player', async (req, res) => {
     const newPlayerPaymentStatus = isGoalieBool ? 'paid' : (String(normalizedPaymentMethod).toLowerCase() === 'pia' ? 'pia' : 'owes');
     const cleanPiaDate = newPlayerPaymentStatus === 'pia' ? normalizePiaDate(piaDate) : '';
     const requestedTeam = assignTeam === 'White' || assignTeam === 'Dark' ? assignTeam : null;
-    const teamForLateAdd = rosterReleased ? requestedTeam : null;
-    if (rosterReleased && !toWaitlist && !teamForLateAdd) {
+    const teamForLateAdd = getEffectiveRosterReleasedState() ? requestedTeam : null;
+    if (false && rosterReleased && !toWaitlist && !teamForLateAdd) {
         return res.status(400).json({ error: "Roster is already released. Choose Team White or Team Dark for this late player." });
     }
     if (toWaitlist) {
@@ -8704,7 +11820,7 @@ app.post('/api/admin/add-player', async (req, res) => {
     if (isGoalieBool && !isGoalieSpotsAvailable()) return res.status(400).json({ error: "Goalie spots are full (maximum 2)." });
     if (!isGoalieBool && remainingSkaterSpots <= 0) return res.status(400).json({ error: "Skater spots are full. Add this player to the waitlist instead." });
     const nowIso = new Date().toISOString();
-    const isLateRosterAddition = !!(rosterReleased && teamForLateAdd);
+    const isLateRosterAddition = getEffectiveRosterReleasedState();
     const newPlayer = hydratePlayerRatingProfile({
         id: Date.now(),
         firstName: cleanFirstName,
@@ -8730,13 +11846,13 @@ app.post('/api/admin/add-player', async (req, res) => {
     applyPersistentPlayerNickname(newPlayer);
         applyPersistentAdminRating(newPlayer);
         applyPersistentPiaPayment(newPlayer);
-    try { await runProtectedMutation('admin-add-player', req, async () => { players.push(newPlayer); if (!isGoalieBool) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1); if (rosterReleased) rebalanceReleasedRoster('admin-add-player-after-release'); }, { playerId: newPlayer.id, rosterReleased, assignTeam: teamForLateAdd }); }
+    try { await runProtectedMutation('admin-add-player', req, async () => { players.push(newPlayer); if (!isGoalieBool) remainingSkaterSpots = Math.max(0, remainingSkaterSpots - 1); if (isLateRosterAddition) rebalanceReleasedRoster('admin-add-player-after-release'); }, { playerId: newPlayer.id, rosterReleased, assignTeam: teamForLateAdd }); }
     catch (err) { console.error('Error adding player:', err); return res.status(500).json({ error: "Failed to add player safely" }); }
-    res.json({ success: true, player: newPlayer, inWaitlist: false, assignTeam: teamForLateAdd, rosterReleased });
+    res.json({ success: true, player: newPlayer, inWaitlist: false, assignTeam: newPlayer.team, rosterReleased });
 });
 
 // ADMIN REMOVE PLAYER - WORKS ON ANY PLAYER AT ANY TIME (NO RESTRICTIONS)
-app.post('/api/admin/remove-player', async (req, res) => {
+registerPortalRoute('post', '/api/admin/remove-player', async (req, res) => {
     const { password, sessionToken, playerId } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     const idToRemove = parseInt(playerId);
@@ -8765,7 +11881,7 @@ app.post('/api/admin/remove-player', async (req, res) => {
     res.json({ success: true, spots: remainingSkaterSpots, removedPlayer: player, autoPromotedPlayer, rosterReleased, rebalanced: false });
 });
 
-app.post('/api/admin/update-spots', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-spots', async (req, res) => {
     const { password, sessionToken, newSpots } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     const spotCount = normalizeSkaterCapacity(newSpots, NaN);
@@ -8782,7 +11898,7 @@ app.post('/api/admin/update-spots', async (req, res) => {
 });
 
 // Update paid amount endpoint
-app.post('/api/admin/update-paid-amount', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-paid-amount', async (req, res) => {
     const { password, sessionToken, playerId, amount, paymentMethod } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
 
@@ -8841,7 +11957,7 @@ app.post('/api/admin/update-paid-amount', async (req, res) => {
 });
 
 // Update payment status endpoint: paid / pia / owes without adding another admin-table column
-app.post('/api/admin/update-payment-status', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-payment-status', async (req, res) => {
     const { password, sessionToken, playerId, status, piaDate, amount, paymentMethod } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
 
@@ -8893,7 +12009,7 @@ app.post('/api/admin/update-payment-status', async (req, res) => {
 });
 
 // Admin override for optional player nickname. Real signup name stays unchanged.
-app.post('/api/admin/update-nickname', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-nickname', async (req, res) => {
     const { password, sessionToken, playerId, nickname } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
 
@@ -8922,7 +12038,7 @@ app.post('/api/admin/update-nickname', async (req, res) => {
 
             if (rosterReleased) {
                 const etNow = getCurrentETTime();
-                const { week, year } = getWeekNumber(etNow);
+                const { week, year } = getHistoryWeekInfo();
                 await saveWeekHistory(year, week, currentWeekData.whiteTeam || [], currentWeekData.darkTeam || []);
             }
         }, { playerId: normalizedPlayerId, nickname: cleanNickname });
@@ -8937,7 +12053,7 @@ app.post('/api/admin/update-nickname', async (req, res) => {
 
 
 // Admin override for player phone number. Updates registered players, waitlist, current roster history payload, and persistent profile keys.
-app.post('/api/admin/update-phone', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-phone', async (req, res) => {
     const { password, sessionToken, playerId, phone } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
 
@@ -8960,10 +12076,20 @@ app.post('/api/admin/update-phone', async (req, res) => {
 
     try {
         await runProtectedMutation('update-phone', req, async () => {
+            const existingAdminRating =
+                getPersistentAdminRating(player)
+                ?? player.adminRating;
+
             player.phone = cleanPhone;
             rememberPersistentPhoneOverride(player, cleanPhone);
             rememberPersistentPlayerNickname(player, player.nickname);
-            rememberPersistentAdminRating(player, player.adminRating ?? player.finalRating ?? player.rating);
+
+            if (existingAdminRating != null) {
+                rememberPersistentAdminRating(
+                    player,
+                    existingAdminRating
+                );
+            }
 
             for (const teamKey of ['whiteTeam', 'darkTeam']) {
                 if (!Array.isArray(currentWeekData?.[teamKey])) continue;
@@ -8978,7 +12104,7 @@ app.post('/api/admin/update-phone', async (req, res) => {
 
             if (rosterReleased) {
                 const etNow = getCurrentETTime();
-                const { week, year } = getWeekNumber(etNow);
+                const { week, year } = getHistoryWeekInfo();
                 await saveWeekHistory(year, week, currentWeekData.whiteTeam || [], currentWeekData.darkTeam || []);
             }
         }, { playerId: normalizedPlayerId, phone: cleanPhone });
@@ -8993,7 +12119,7 @@ app.post('/api/admin/update-phone', async (req, res) => {
 
 // Admin override for a registered goalie's legal/display name.
 // Keeps the active roster, weekly auto-add goalie record, and saved spare contact in sync.
-app.post('/api/admin/update-goalie-name', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-goalie-name', async (req, res) => {
     const { playerId, firstName, lastName } = req.body || {};
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
 
@@ -9053,7 +12179,7 @@ app.post('/api/admin/update-goalie-name', async (req, res) => {
 
             if (rosterReleased) {
                 const etNow = getCurrentETTime();
-                const { week, year } = getWeekNumber(etNow);
+                const { week, year } = getHistoryWeekInfo();
                 await saveWeekHistory(year, week, currentWeekData.whiteTeam || [], currentWeekData.darkTeam || []);
             }
         }, { playerId: normalizedPlayerId, oldFirstName, oldLastName, firstName: cleanFirstName, lastName: cleanLastName });
@@ -9067,7 +12193,7 @@ app.post('/api/admin/update-goalie-name', async (req, res) => {
 });
 
 // Admin override for final player rating
-app.post('/api/admin/update-rating', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-rating', async (req, res) => {
     const { password, sessionToken, playerId, newRating } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
     const ratingNum = roundRating(parseFloat(newRating));
@@ -9080,7 +12206,7 @@ app.post('/api/admin/update-rating', async (req, res) => {
         await runProtectedMutation('update-rating', req, async () => {
             player.adminRating = ratingNum;
             rememberPersistentAdminRating(player, ratingNum);
-            player.adminAdjustment = roundRating(ratingNum - derivedRating);
+            player.adminAdjustment = roundAdminAdjustment(ratingNum - derivedRating);
             player.finalRating = ratingNum;
             player.rating = ratingNum;
         }, { playerId, oldRating, newRating: ratingNum });
@@ -9093,7 +12219,7 @@ app.post('/api/admin/update-rating', async (req, res) => {
 
 
 // Admin-only add/update for spare goalie contacts used by both Admin and the goalie panel
-app.post('/api/admin/save-spare-goalie-contact', async (req, res) => {
+registerPortalRoute('post', '/api/admin/save-spare-goalie-contact', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Unauthorized' });
 
     const goalie = normalizeGoalieContact(req.body?.goalie || req.body || {});
@@ -9132,7 +12258,7 @@ app.post('/api/admin/save-spare-goalie-contact', async (req, res) => {
 
 
 // Admin-only rating update for spare goalie contacts saved from the goalie panel
-app.post('/api/admin/update-spare-goalie-rating', async (req, res) => {
+registerPortalRoute('post', '/api/admin/update-spare-goalie-rating', async (req, res) => {
     const { index, newRating } = req.body || {};
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Unauthorized' });
 
@@ -9173,7 +12299,7 @@ app.post('/api/admin/update-spare-goalie-rating', async (req, res) => {
 
 
 // Admin-only delete for spare goalie contacts used by both Admin and the goalie panel
-app.post('/api/admin/delete-spare-goalie-contact', async (req, res) => {
+registerPortalRoute('post', '/api/admin/delete-spare-goalie-contact', async (req, res) => {
     const { index } = req.body || {};
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Unauthorized' });
 
@@ -9285,7 +12411,7 @@ function buildAdminRosterContactExport() {
     };
 }
 
-app.get('/api/admin/roster-contacts', (req, res) => {
+registerPortalRoute('get', '/api/admin/roster-contacts', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: 'Unauthorized - Admin access only' });
     }
@@ -9297,7 +12423,7 @@ app.get('/api/admin/roster-contacts', (req, res) => {
     res.json(buildAdminRosterContactExport());
 });
 
-app.get('/api/admin/roster-contacts.csv', (req, res) => {
+registerPortalRoute('get', '/api/admin/roster-contacts.csv', (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).send('Unauthorized');
     }
@@ -9312,22 +12438,61 @@ app.get('/api/admin/roster-contacts.csv', (req, res) => {
     res.send(exportData.csv);
 });
 
-app.post('/api/admin/release-roster', async (req, res) => {
+registerPortalRoute('post', '/api/admin/release-roster', async (req, res) => {
     const { password, sessionToken } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: "Unauthorized" });
+    if (getEffectiveRosterReleasedState()) {
+        return res.status(409).json({
+            error: "Roster is already released. Existing team assignments are protected."
+        });
+    }
+
     if (players.length === 0) return res.status(400).json({ error: "No players registered yet" });
     try {
         const etTime = getCurrentETTime();
-        const { week, year } = getWeekNumber(etTime);
-        const teams = generateFairTeams();
+        const { week, year } = getHistoryWeekInfo();
+        const cancellationTiming =
+            getCancellationTimingStatus(etTime);
+
+        const releaseGameDate =
+            getCurrentRosterGameDate();
+
+        const releaseGameTime =
+            getCurrentRosterGameTime();
+
+        const releaseGameLocation =
+            getCurrentRosterGameLocation();
+
+        let teams;
+
         await runProtectedMutation('release-roster', req, async () => {
+            teams = generateFairTeams();
             rosterReleased = true;
             collectorPageEnabled = true;
             resetArmed = true;
             syncScheduledActionRunMarker(rosterReleaseSchedule.at, 'release', etTime);
             // Preserve the admin-controlled announcement state/text. The automatic
             // roster-release information is rendered separately on the player page.
-            currentWeekData = { weekNumber: week, year, releaseDate: new Date().toISOString(), rosterReleaseTime: Date.now(), gameLocation: gameLocation, gameTime: gameTime, gameDate: gameDate, whiteTeam: teams.whiteTeam, darkTeam: teams.darkTeam };
+            currentWeekData = {
+                weekNumber: week,
+                year,
+                releaseDate: new Date().toISOString(),
+                rosterReleaseTime: Date.now(),
+
+                cancellationDeadlineAt:
+                    formatCancellationDeadlineLocal(
+                        cancellationTiming.deadline
+                    ),
+
+                cancellationDeadlineSource:
+                    cancellationTiming.deadlineSource,
+
+                gameLocation: releaseGameLocation,
+                gameTime: releaseGameTime,
+                gameDate: releaseGameDate,
+                whiteTeam: teams.whiteTeam,
+                darkTeam: teams.darkTeam
+            };
         }, { week, year });
         await saveWeekHistory(year, week, teams.whiteTeam, teams.darkTeam);
         res.json({ success: true, message: "Roster released successfully. Reset arm is now ON.", whiteTeam: teams.whiteTeam, darkTeam: teams.darkTeam, whiteRating: teams.whiteRating.toFixed(1), darkRating: teams.darkRating.toFixed(1), signupLocked: requirePlayerCode, rosterReleased: true });
@@ -9357,68 +12522,36 @@ function rebuildCurrentWeekTeamsFromPlayers() {
     };
 }
 
-app.post('/api/admin/rebalance-roster', async (req, res) => {
-    const { mode, whitePlayerId, darkPlayerId } = req.body || {};
-    if (!isAuthorizedAdminRequest(req)) return res.status(401).json({ error: 'Unauthorized' });
-    if (!getEffectiveRosterReleasedState()) return res.status(400).json({ error: 'Roster must be released before rebalancing.' });
-
-    try {
-        let teams = null;
-        await runProtectedMutation('admin-rebalance-roster', req, async () => {
-            if (String(mode || '').toLowerCase() === 'auto') {
-                teams = generateFairTeams();
-            } else {
-                const whiteId = String(whitePlayerId || '').trim();
-                const darkId = String(darkPlayerId || '').trim();
-                const whitePlayer = players.find(p => String(p.id) === whiteId && p.team === 'White');
-                const darkPlayer = players.find(p => String(p.id) === darkId && p.team === 'Dark');
-                if (!whitePlayer || !darkPlayer) throw new Error('Select one White player and one Dark player to swap.');
-                const whiteOriginal = whitePlayer.team;
-                const darkOriginal = darkPlayer.team;
-                whitePlayer.team = 'Dark';
-                darkPlayer.team = 'White';
-                try {
-                    teams = rebuildCurrentWeekTeamsFromPlayers();
-                } catch (err) {
-                    whitePlayer.team = whiteOriginal;
-                    darkPlayer.team = darkOriginal;
-                    throw err;
-                }
-            }
-
-            currentWeekData = {
-                ...(currentWeekData || {}),
-                whiteTeam: teams.whiteTeam,
-                darkTeam: teams.darkTeam,
-                rosterReleaseTime: currentWeekData?.rosterReleaseTime || Date.now(),
-                releaseDate: currentWeekData?.releaseDate || new Date().toISOString()
-            };
-        }, { mode: mode || 'swap', whitePlayerId, darkPlayerId });
-
-        if (currentWeekData && currentWeekData.weekNumber && currentWeekData.year) {
-            await saveWeekHistory(currentWeekData.year, currentWeekData.weekNumber, currentWeekData.whiteTeam, currentWeekData.darkTeam);
-        }
-
-        res.json({
-            success: true,
-            message: 'Roster rebalanced successfully.',
-            whiteTeam: teams.whiteTeam,
-            darkTeam: teams.darkTeam,
-            whiteRating: Number(teams.whiteRating || 0).toFixed(1),
-            darkRating: Number(teams.darkRating || 0).toFixed(1),
-            whiteBalance: teams.whiteBalance,
-            darkBalance: teams.darkBalance,
-            rosterRuleValidation: teams.rosterRuleValidation
-        });
-    } catch (error) {
-        console.error('Roster rebalance error:', error);
-        res.status(400).json({ error: error.message || 'Could not rebalance roster.' });
+registerPortalRoute('post', '/api/admin/rebalance-roster', async (req, res) => {
+    if (!isAuthorizedAdminRequest(req)) {
+        return res.status(401).json({ error: 'Unauthorized' });
     }
+
+    return res.status(409).json({
+        error: 'Released roster team assignments are protected. Rebalancing is disabled.'
+    });
 });
 
-app.post('/api/admin/manual-reset', async (req, res) => {
+registerPortalRoute('post', '/api/admin/manual-reset', async (req, res) => {
     const { password, sessionToken } = req.body;
     if (!isAuthorizedAdminRequest(req)) return res.status(401).send("Unauthorized");
+    if (hasProtectedPresetSchedule()) {
+        const completed = await checkWeeklyReset();
+
+        if (!completed) {
+            return res.status(409).json({
+                error: 'A game preset is pending or active. ' +
+                    'Weekly reset must occur within its safe scheduled window.'
+            });
+        }
+
+        return res.json({
+            success: true,
+            message: 'Preset-aware weekly reset completed',
+            code: playerSignupCode
+        });
+    }
+
     await savePaymentReportSnapshot('manual_reset');
     if (rosterReleased && currentWeekData.weekNumber) {
         await saveWeekHistory(currentWeekData.year, currentWeekData.weekNumber, currentWeekData.whiteTeam, currentWeekData.darkTeam);
@@ -9450,7 +12583,7 @@ app.post('/api/admin/manual-reset', async (req, res) => {
 });
 
 // ADMIN ONLY: Export payment data to CSV
-app.get('/api/admin/export-payments', async (req, res) => {
+registerPortalRoute('get', '/api/admin/export-payments', async (req, res) => {
     const { sessionToken } = req.query;
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -9478,7 +12611,7 @@ app.get('/api/admin/export-payments', async (req, res) => {
     }
 });
 
-app.get('/api/admin/payment-reports', async (req, res) => {
+registerPortalRoute('get', '/api/admin/payment-reports', async (req, res) => {
     const { sessionToken, limit } = req.query;
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -9489,7 +12622,7 @@ app.get('/api/admin/payment-reports', async (req, res) => {
     res.json({ reports });
 });
 
-app.get('/api/admin/payment-reports/latest', async (req, res) => {
+registerPortalRoute('get', '/api/admin/payment-reports/latest', async (req, res) => {
     const { sessionToken } = req.query;
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -9506,7 +12639,7 @@ app.get('/api/admin/payment-reports/latest', async (req, res) => {
     res.send(report.report_csv);
 });
 
-app.get('/api/admin/payment-reports/:id/download', async (req, res) => {
+registerPortalRoute('get', '/api/admin/payment-reports/:id/download', async (req, res) => {
     const { sessionToken } = req.query;
 
     if (!isAuthorizedAdminRequest(req)) {
@@ -9528,7 +12661,7 @@ app.get('/api/admin/payment-reports/:id/download', async (req, res) => {
     res.send(report.report_csv);
 });
 
-app.delete('/api/admin/payment-reports/:id', async (req, res) => {
+registerPortalRoute('delete', '/api/admin/payment-reports/:id', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: 'Unauthorized - Admin access only' });
     }
@@ -9607,7 +12740,7 @@ function getSystemWarnings(dbInfo, backupInfo) {
     return warnings;
 }
 
-app.get('/api/admin/system-status', async (req, res) => {
+registerPortalRoute('get', '/api/admin/system-status', async (req, res) => {
     if (!isAuthorizedAdminRequest(req)) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
@@ -9710,7 +12843,7 @@ async function respondWithHealthPayload(req, res, extra = {}) {
     }));
 }
 
-app.get('/api/cron/heartbeat', async (req, res) => {
+registerPortalRoute('get', '/api/cron/heartbeat', async (req, res) => {
     lastCronHeartbeatAt = new Date().toISOString();
     lastCronUserAgent = req.headers['user-agent'] || '';
     return respondWithHealthPayload(req, res, { scheduler: 'ran' });
@@ -9733,7 +12866,7 @@ app.head('/health', async (req, res) => {
     res.sendStatus(200);
 });
 
-app.get('/api/health', async (req, res) => {
+registerPortalRoute('get', '/api/health', async (req, res) => {
     lastHealthPingAt = new Date().toISOString();
     return respondWithHealthPayload(req, res);
 });
@@ -9745,11 +12878,28 @@ app.head('/api/health', async (req, res) => {
 
 
 async function flushAndExit(code = 0, signal = 'exit') {
+    if (portalShuttingDown) return;
+    portalShuttingDown = true;
+
     try {
-        await saveData(`shutdown-${String(signal).toLowerCase()}`);
-        await appendDataAudit('shutdown_flush', 'success', { signal, code });
+        await withPortalStateLock(async () => {
+            const result = await saveData(
+                `shutdown-${String(signal).toLowerCase()}`
+            );
+
+            if (!result?.ok) {
+                throw new Error(
+                    result?.error || 'Shutdown save failed'
+                );
+            }
+
+            await appendDataAudit(
+                'shutdown_flush', 'success', { signal, code }
+            );
+        });
     } catch (err) {
         console.error('Shutdown flush error:', err.message);
+        if (code === 0) code = 1;
     } finally {
         process.exit(code);
     }
@@ -9767,7 +12917,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 // Initialize and start
-const PAYMENT_PASSWORD = String(process.env.PAYMENT_PASSWORD || process.env.COLLECTOR_PASSWORD || '').trim();
+const PAYMENT_PASSWORD = readSecretOrEnv('PAYMENT_PASSWORD', 'PAYMENT_PASSWORD_FILE') || String(process.env.COLLECTOR_PASSWORD || '').trim();
 function isPaymentExcludedPlayer(player = {}) {
     const first = String(player.firstName || '').trim().toLowerCase();
     const last = String(player.lastName || '').trim().toLowerCase();
@@ -9776,15 +12926,64 @@ function isPaymentExcludedPlayer(player = {}) {
 function getPaymentPlayers() {
     return (Array.isArray(players) ? players : []).filter(p => !isPaymentExcludedPlayer(p));
 }
-function createPaymentSessionToken(rememberMe = true) {
-    const expiresIn = rememberMe ? `${ADMIN_REMEMBER_TOKEN_TTL_DAYS}d` : `${ADMIN_SESSION_TOKEN_TTL_HOURS}h`;
-    return jwt.sign({ role: 'payment', jti: crypto.randomUUID(), remember: !!rememberMe }, ADMIN_TOKEN_SECRET, { expiresIn });
+
+const ROLE_SESSION_TTL_HOURS = 24;
+
+const ROLE_SESSION_COOKIE_OPTIONS = {
+    httpOnly:true,
+    secure:true,
+    sameSite:'strict',
+    path:'/'
+};
+
+function roleSessionCookieName(role) {
+    return role === 'goalie'
+        ? '__Host-phansGoalieSession'
+        : '__Host-phansPaymentSession';
+}
+
+function setRoleSessionCookie(res,role,token) {
+    res.cookie(
+        roleSessionCookieName(role),
+        token,
+        {
+            ...ROLE_SESSION_COOKIE_OPTIONS,
+            maxAge:ROLE_SESSION_TTL_HOURS * 3600000
+        }
+    );
+}
+
+function clearRoleSessionCookie(res,role) {
+    res.clearCookie(
+        roleSessionCookieName(role),
+        ROLE_SESSION_COOKIE_OPTIONS
+    );
+}
+
+function readRoleSessionCookie(req,role) {
+    const prefix = roleSessionCookieName(role) + '=';
+
+    const value = String(req.headers.cookie || '')
+        .split(';')
+        .map(part=>part.trim())
+        .find(part=>part.startsWith(prefix));
+
+    if (!value) return '';
+
+    const token = value.slice(prefix.length);
+
+    return /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+        .test(token) ? token : '';
+}
+
+function createPaymentSessionToken(rememberMe = false) {
+    return jwt.sign({ role: 'payment', jti: crypto.randomUUID(), pv: authSecurity.roleVersion('payment') }, ADMIN_TOKEN_SECRET, { expiresIn: `${ROLE_SESSION_TTL_HOURS}h` });
 }
 function isValidPaymentSession(token) {
     if (isValidAdminSession(token)) return true;
     try {
         const decoded = jwt.verify(String(token || '').trim(), ADMIN_TOKEN_SECRET);
-        return !!decoded && decoded.role === 'payment';
+        return !!decoded && decoded.role === 'payment' && decoded.pv === authSecurity.roleVersion('payment') && !adminSessionState.revokedJtis?.[decoded.jti];
     } catch (err) {
         return false;
     }
@@ -9807,7 +13006,7 @@ function requirePaymentAuth(req, res) {
 
 
 // GOALIE CONTACT PAGE: private access for substitute goalie contacts
-const GOALIE_PASSWORD = String(process.env.GOALIE_PASSWORD || '').trim();
+const GOALIE_PASSWORD = readSecretOrEnv('GOALIE_PASSWORD', 'GOALIE_PASSWORD_FILE');
 const EXTRA_GOALIE_CONTACTS = [];
 
 let extraGoalieContacts = EXTRA_GOALIE_CONTACTS.map(goalie => ({ ...goalie }));
@@ -9861,16 +13060,15 @@ function buildGoalieInText(goalie = {}, req = null) {
     return `${greeting} you're in. Check the Hockey Portal for details.`;
 }
 
-function createGoalieSessionToken(rememberMe = true) {
-    const expiresIn = rememberMe ? `${ADMIN_REMEMBER_TOKEN_TTL_DAYS}d` : `${ADMIN_SESSION_TOKEN_TTL_HOURS}h`;
-    return jwt.sign({ role: 'goalie', jti: crypto.randomUUID(), remember: !!rememberMe }, ADMIN_TOKEN_SECRET, { expiresIn });
+function createGoalieSessionToken(rememberMe = false) {
+    return jwt.sign({ role: 'goalie', jti: crypto.randomUUID(), pv: authSecurity.roleVersion('goalie') }, ADMIN_TOKEN_SECRET, { expiresIn: `${ROLE_SESSION_TTL_HOURS}h` });
 }
 
 function isValidGoalieSession(token) {
     if (isValidAdminSession(token)) return true;
     try {
         const decoded = jwt.verify(String(token || '').trim(), ADMIN_TOKEN_SECRET);
-        return !!decoded && decoded.role === 'goalie';
+        return !!decoded && decoded.role === 'goalie' && decoded.pv === authSecurity.roleVersion('goalie') && !adminSessionState.revokedJtis?.[decoded.jti];
     } catch (err) {
         return false;
     }
@@ -9987,14 +13185,113 @@ app.get('/goalies', (req, res) => {
     return sendPublic(res, 'goalies.html');
 });
 
-app.post('/api/goalies/login', adminLoginLimiter, (req, res) => {
+registerPortalRoute('post', '/api/goalies/login', (req, res, next) => authSecurity.check(req, res, next), (req, res) => {
     const { password, rememberMe } = req.body || {};
     if (!GOALIE_PASSWORD) return res.status(503).json({ error: 'GOALIE_PASSWORD is not configured.' });
-    if (String(password || '').trim() !== GOALIE_PASSWORD) return res.status(401).json({ error: 'Invalid password' });
-    res.json({ success: true, sessionToken: createGoalieSessionToken(rememberMe !== false) });
+    if (!authSecurity.validRolePassword('goalie', password, GOALIE_PASSWORD)) return authSecurity.fail(req, res);
+    authSecurity.success(req);
+    
+    const sessionToken = createGoalieSessionToken(false);
+
+    setRoleSessionCookie(res,'goalie',sessionToken);
+
+    res.set('Cache-Control','no-store');
+
+    res.json({
+        success:true,
+        sessionToken
+    });
+
 });
 
-app.post('/api/goalies/list', (req, res) => {
+
+registerPortalRoute(
+    'post',
+    '/api/goalies/resume-session',
+    (req,res) => {
+
+
+    res.set('Cache-Control','no-store');
+
+    const token = readRoleSessionCookie(req,'goalie');
+
+    if (!token ||
+        !isValidGoalieSession(token) ||
+        jwt.decode(token)?.role !== 'goalie') {
+
+        clearRoleSessionCookie(res,'goalie');
+
+        return res.status(401).json({
+            error:'Session expired. Please log in again.'
+        });
+    }
+
+    // Resume the original token without extending expiry.
+
+    return res.json({
+        success:true,
+        sessionToken:token
+    });
+});
+
+registerPortalRoute('post', '/api/goalies/logout', (req,res) => {
+
+    res.set('Cache-Control','no-store');
+
+    const tokens = [...new Set([
+        getGoalieAuthToken(req),
+        readRoleSessionCookie(req,'goalie')
+    ].filter(Boolean))].filter(
+        token => isValidGoalieSession(token)
+    );
+
+    const revoked = [];
+
+    for (const token of tokens) {
+
+        const decoded = jwt.decode(token);
+
+        if (!decoded?.jti) continue;
+
+        revoked.push({
+            jti:decoded.jti,
+            previous:adminSessionState.revokedJtis[decoded.jti]
+        });
+
+        adminSessionState.revokedJtis[decoded.jti] =
+            Number(decoded.exp || 0);
+    }
+
+    if (revoked.length && !saveAdminSessionState()) {
+
+        for (const entry of revoked) {
+
+            if (entry.previous === undefined) {
+                delete adminSessionState.revokedJtis[entry.jti];
+            } else {
+                adminSessionState.revokedJtis[entry.jti] =
+                    entry.previous;
+            }
+        }
+
+        return res.status(503).json({
+            success:false,
+            error:'Could not save session logout. Please try again.'
+        });
+    }
+
+    clearRoleSessionCookie(res,'goalie');
+
+    if (!tokens.length) {
+        return res.status(401).json({
+            error:'Session already expired.'
+        });
+    }
+
+    return res.json({success:true});
+});
+
+registerPortalRoute('post', '/api/goalies/list', (req, res) => {
     if (!requireGoalieAuth(req, res)) return;
     res.json({
         success: true,
@@ -10009,7 +13306,7 @@ app.post('/api/goalies/list', (req, res) => {
 });
 
 
-app.get('/api/goalies/export', (req, res) => {
+registerPortalRoute('get', '/api/goalies/export', (req, res) => {
     if (!requireGoalieAuth(req, res)) return;
     const rawBackupGoalies = (Array.isArray(extraGoalieContacts) ? extraGoalieContacts : [])
         .map(normalizeGoalieContact)
@@ -10030,7 +13327,7 @@ app.get('/api/goalies/export', (req, res) => {
     });
 });
 
-app.post('/api/goalies/import', async (req, res) => {
+registerPortalRoute('post', '/api/goalies/import', async (req, res) => {
     if (!requireGoalieAuth(req, res)) return;
 
     const mode = String(req.body?.mode || 'merge').trim().toLowerCase() === 'replace' ? 'replace' : 'merge';
@@ -10097,7 +13394,7 @@ app.post('/api/goalies/import', async (req, res) => {
 });
 
 
-app.post('/api/goalies/add-contact', async (req, res) => {
+registerPortalRoute('post', '/api/goalies/add-contact', async (req, res) => {
     if (!requireGoalieAuth(req, res)) return;
     const goalie = normalizeGoalieContact(req.body?.goalie || req.body || {});
     if (!goalie.firstName || !goalie.lastName || normalizePhoneDigits(goalie.phone).length !== 10) {
@@ -10124,7 +13421,7 @@ app.post('/api/goalies/add-contact', async (req, res) => {
 });
 
 
-app.post('/api/goalies/cancel', async (req, res) => {
+registerPortalRoute('post', '/api/goalies/cancel', async (req, res) => {
     if (!requireGoalieAuth(req, res)) return;
 
     // Goalie panel rule:
@@ -10136,7 +13433,7 @@ app.post('/api/goalies/cancel', async (req, res) => {
     });
 });
 
-app.post('/api/goalies/substitute', async (req, res) => {
+registerPortalRoute('post', '/api/goalies/substitute', async (req, res) => {
     if (!requireGoalieAuth(req, res)) return;
     const cancelGoalieId = String(req.body?.cancelGoalieId || '').trim();
     const substitute = normalizeGoalieContact(req.body?.substitute || {});
@@ -10242,15 +13539,115 @@ app.get('/payment', (req, res) => {
     return sendPublic(res, 'collector.html');
 });
 
-app.post('/api/collector/login', adminLoginLimiter, (req, res) => {
+registerPortalRoute('post', '/api/collector/login', (req, res, next) => authSecurity.check(req, res, next), (req, res) => {
     if (!requirePaymentPageEnabled(req, res)) return;
     const { password, rememberMe } = req.body || {};
     if (!PAYMENT_PASSWORD) return res.status(503).json({ error: 'PAYMENT_PASSWORD or COLLECTOR_PASSWORD is not configured.' });
-    if (String(password || '').trim() !== PAYMENT_PASSWORD) return res.status(401).json({ error: 'Invalid password' });
-    res.json({ success: true, sessionToken: createPaymentSessionToken(rememberMe !== false) });
+    if (!authSecurity.validRolePassword('payment', password, PAYMENT_PASSWORD)) return authSecurity.fail(req, res);
+    authSecurity.success(req);
+    
+    const sessionToken = createPaymentSessionToken(false);
+
+    setRoleSessionCookie(res,'payment',sessionToken);
+
+    res.set('Cache-Control','no-store');
+
+    res.json({
+        success:true,
+        sessionToken
+    });
+
 });
 
-app.post('/api/collector/players', (req, res) => {
+
+registerPortalRoute(
+    'post',
+    '/api/collector/resume-session',
+    (req,res) => {
+
+    if (!requirePaymentPageEnabled(req,res)) return;
+
+    res.set('Cache-Control','no-store');
+
+    const token = readRoleSessionCookie(req,'payment');
+
+    if (!token ||
+        !isValidPaymentSession(token) ||
+        jwt.decode(token)?.role !== 'payment') {
+
+        clearRoleSessionCookie(res,'payment');
+
+        return res.status(401).json({
+            error:'Session expired. Please log in again.'
+        });
+    }
+
+    // Resume the original token without extending expiry.
+
+    return res.json({
+        success:true,
+        sessionToken:token
+    });
+});
+
+registerPortalRoute('post', '/api/collector/logout', (req,res) => {
+
+    res.set('Cache-Control','no-store');
+
+    const tokens = [...new Set([
+        getPaymentAuthToken(req),
+        readRoleSessionCookie(req,'payment')
+    ].filter(Boolean))].filter(
+        token => isValidPaymentSession(token)
+    );
+
+    const revoked = [];
+
+    for (const token of tokens) {
+
+        const decoded = jwt.decode(token);
+
+        if (!decoded?.jti) continue;
+
+        revoked.push({
+            jti:decoded.jti,
+            previous:adminSessionState.revokedJtis[decoded.jti]
+        });
+
+        adminSessionState.revokedJtis[decoded.jti] =
+            Number(decoded.exp || 0);
+    }
+
+    if (revoked.length && !saveAdminSessionState()) {
+
+        for (const entry of revoked) {
+
+            if (entry.previous === undefined) {
+                delete adminSessionState.revokedJtis[entry.jti];
+            } else {
+                adminSessionState.revokedJtis[entry.jti] =
+                    entry.previous;
+            }
+        }
+
+        return res.status(503).json({
+            success:false,
+            error:'Could not save session logout. Please try again.'
+        });
+    }
+
+    clearRoleSessionCookie(res,'payment');
+
+    if (!tokens.length) {
+        return res.status(401).json({
+            error:'Session already expired.'
+        });
+    }
+
+    return res.json({success:true});
+});
+
+registerPortalRoute('post', '/api/collector/players', (req, res) => {
     if (!requirePaymentPageEnabled(req, res)) return;
     if (!requirePaymentAuth(req, res)) return;
     const paymentPlayers = getPaymentPlayers().map(p => ({ ...p, firstName: getRosterFirstName(p) }));
@@ -10275,7 +13672,7 @@ app.post('/api/collector/players', (req, res) => {
     });
 });
 
-app.post('/api/collector/update-paid-amount', async (req, res) => {
+registerPortalRoute('post', '/api/collector/update-paid-amount', async (req, res) => {
     if (!requirePaymentPageEnabled(req, res)) return;
     if (!requirePaymentAuth(req, res)) return;
     if (!rosterReleased) return res.status(403).json({ error: 'Payment page opens after roster release.' });
@@ -10340,7 +13737,7 @@ app.get('/collect', (req, res) => res.redirect('/payment'));
 app.get('/collector', (req, res) => res.redirect('/payment'));
 
 app.listen(PORT, () => {
-        console.log(`Phan's Friday Hockey server running on port ${PORT}`);
+        console.log(`Phan's dynamic Hockey Portal running on port ${PORT}`);
         console.log(`Location: ${gameLocation}`);
         console.log(`Time: ${gameTime}`);
         console.log(`Date: ${gameDate}`);
@@ -10348,11 +13745,16 @@ app.listen(PORT, () => {
         console.log(`Auto-add goalies for ${getGameDayName()}: ${getWeeklyAutoAddPlayers().filter(p => p.isGoalie).map(p => `${p.firstName} ${p.lastName}`).join(', ')}`);
         console.log(`Current players registered: ${players.length}`);
         console.log(`Background scheduler: ${BACKGROUND_SCHEDULER_ENABLED ? 'enabled' : 'disabled (request-driven mode)'}`);
-        console.log(`Recommended external keepalive cron: * * * * * -> /api/cron/heartbeat (Eastern scheduler-safe)`);
-        console.log(`Recommended external keepalive cron: * * * * * -> /api/cron/heartbeat (Eastern scheduler-safe)`);
+        console.log('Internal scheduler runs locally; no external keepalive cron required.');
     });
 }).catch(err => {
-    console.error('Failed to initialize database, starting with file fallback:', err);
+    console.error('Failed to initialize database:', err);
+    if (HAS_DB) {
+        console.error('FATAL: PostgreSQL required for this instance; refusing file-mode fallback.');
+        process.exit(1);
+        return;
+    }
+    console.error('Starting standalone file mode because DATABASE_URL and DB_HOST are both unset.');
     loadDataFromFile();
     refreshPersistedStateFingerprint();
     

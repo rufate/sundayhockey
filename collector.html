@@ -24,6 +24,15 @@ table{width:100%;border-collapse:collapse;margin-top:8px}th,td{border-bottom:1px
 <div class="login-box" id="loginBox">
   <h3>Enter Collector Password</h3>
   <input type="password" id="passwordInput" placeholder="Password" autocomplete="current-password">
+<label style="display:flex;align-items:center;
+              gap:8px;margin:10px 0 14px;
+              font-size:14px;cursor:pointer;">
+    <input type="checkbox"
+           id="showRolePassword"
+           style="width:auto;margin:0;"
+           onchange="document.getElementById('passwordInput').type=this.checked?'text':'password'">
+    Show password
+</label>
   <button onclick="login()">Login</button>
   <div class="error" id="loginError"></div>
 </div>
@@ -49,7 +58,8 @@ table{width:100%;border-collapse:collapse;margin-top:8px}th,td{border-bottom:1px
 <script>
 const API_URL = window.location.origin;
 const TOKEN_KEY = 'phansCollectorSessionToken';
-let sessionToken = localStorage.getItem(TOKEN_KEY) || '';
+let sessionToken = sessionStorage.getItem(TOKEN_KEY) || '';
+localStorage.removeItem(TOKEN_KEY); // discard persistent legacy tokens
 
 function headers(){return {'Content-Type':'application/json','Authorization':'Bearer '+sessionToken,'X-Admin-Auth':sessionToken};}
 function fmtTime(v){try{return new Date(v).toLocaleString('en-US',{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}catch(e){return '';}}
@@ -62,14 +72,71 @@ async function login(){
     const res = await fetch(`${API_URL}/api/collector/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password,rememberMe:true})});
     const data = await res.json().catch(()=>({}));
     if(!res.ok) throw new Error(data.error || 'Invalid password');
-    sessionToken = data.sessionToken; localStorage.setItem(TOKEN_KEY, sessionToken);
+    sessionToken = data.sessionToken; sessionStorage.setItem(TOKEN_KEY, sessionToken);
+    document.getElementById('passwordInput').value='';
+    document.getElementById('passwordInput').type='password';
+    document.getElementById('showRolePassword').checked=false;
+
     document.getElementById('loginBox').classList.add('hidden');
     document.getElementById('collectorPanel').classList.remove('hidden');
     document.getElementById('logoutBtn').classList.remove('hidden');
     await loadData();
   }catch(e){err.textContent=e.message || 'Login failed'; err.style.display='block';}
 }
-function logout(){localStorage.removeItem(TOKEN_KEY); sessionToken=''; location.reload();}
+let roleLogoutInProgress = false;
+
+async function logout(){
+
+    if(roleLogoutInProgress) return;
+
+    roleLogoutInProgress = true;
+
+    try{
+
+        const res = await fetch(
+            `${API_URL}/api/collector/logout`,
+            {
+                method:'POST',
+                credentials:'same-origin',
+                headers:{
+                    'Content-Type':'application/json',
+                    'Authorization':'Bearer '+sessionToken
+                },
+                body:'{}',
+                cache:'no-store',
+                signal:AbortSignal.timeout(10000)
+            }
+        );
+
+        if(!res.ok && res.status !== 401){
+
+            const data = await res.json().catch(()=>({}));
+
+            throw new Error(
+                data.error ||
+                'Could not log out. Please try again.'
+            );
+        }
+
+        sessionStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(TOKEN_KEY);
+
+        sessionToken = '';
+
+        location.reload();
+
+    }catch(err){
+
+        alert(
+            err.message ||
+            'Logout failed. Please try again.'
+        );
+
+    }finally{
+
+        roleLogoutInProgress = false;
+    }
+}
 
 async function loadData(){
   if(!sessionToken) return;
@@ -168,7 +235,58 @@ async function customAmount(playerId){
   const cash = confirm('Was this paid in CASH?\n\nOK = Cash\nCancel = E-Transfer');
   await setPaid(playerId, amount, cash ? 'Cash' : 'E-Transfer');
 }
-if(sessionToken){document.getElementById('loginBox').classList.add('hidden');document.getElementById('collectorPanel').classList.remove('hidden');document.getElementById('logoutBtn').classList.remove('hidden');loadData();}
+
+function showPanel(){
+    document.getElementById('loginBox')
+        .classList.add('hidden');
+
+    document.getElementById('collectorPanel')
+        .classList.remove('hidden');
+
+    document.getElementById('logoutBtn')
+        .classList.remove('hidden');
+}
+
+async function restoreRoleSession(){
+    if(sessionToken){
+        showPanel();
+        await loadData();
+        return;
+    }
+
+    try{
+        const res = await fetch(
+            `${API_URL}/api/collector/resume-session`,
+            {
+                method:'POST',
+                credentials:'same-origin',
+                headers:{
+                    'Content-Type':'application/json'
+                },
+                body:'{}',
+                cache:'no-store'
+            }
+        );
+
+        if(!res.ok) return;
+
+        const data = await res.json();
+
+        if(!data.success || !data.sessionToken) return;
+
+        sessionToken = data.sessionToken;
+
+        sessionStorage.setItem(TOKEN_KEY,sessionToken);
+
+        showPanel();
+        await loadData();
+
+    }catch(err){
+        console.warn('Session recovery unavailable');
+    }
+}
+
+restoreRoleSession();
 let collectorPollInFlight=false;
 setInterval(async()=>{
   if(!sessionToken || document.hidden || collectorPollInFlight) return;

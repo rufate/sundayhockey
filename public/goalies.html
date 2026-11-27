@@ -47,6 +47,16 @@ input,select{width:100%;padding:12px;margin:8px 0;background:#3d3d3d;border:1px 
 <div class="login-box" id="loginBox">
   <h3>Enter Goalie Password</h3>
   <input type="password" id="passwordInput" placeholder="Password" autocomplete="current-password">
+<label style="display:flex;align-items:center;
+              gap:8px;margin:10px 0 14px;
+              font-size:14px;cursor:pointer;">
+    <input type="checkbox"
+           id="showRolePassword"
+           style="width:auto;margin:0;"
+           onchange="document.getElementById('passwordInput').type=this.checked?'text':'password'">
+    Show password
+</label>
+
   <button onclick="login()">Login</button>
   <div class="error" id="loginError"></div>
 </div>
@@ -80,7 +90,7 @@ input,select{width:100%;padding:12px;margin:8px 0;background:#3d3d3d;border:1px 
   </div>
 </div>
 
-<div class="footer">© 2026 Phan Anthony Ly. All Rights Reserved.</div>
+<div class="footer">© 2026 <a href="https://pcmedic8.ddnsgeek.com" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none;">Phan Anthony Ly</a>. All Rights Reserved.</div>
 </div>
 
 <div class="modal" id="subModal">
@@ -106,7 +116,8 @@ input,select{width:100%;padding:12px;margin:8px 0;background:#3d3d3d;border:1px 
 <script>
 const API_URL = window.location.origin;
 const TOKEN_KEY = 'phansGoalieSessionToken';
-let sessionToken = localStorage.getItem(TOKEN_KEY) || '';
+let sessionToken = sessionStorage.getItem(TOKEN_KEY) || '';
+localStorage.removeItem(TOKEN_KEY); // discard persistent legacy tokens
 let currentData = {currentGoalies:[], regularGoalies:[], backupGoalies:[]};
 let selectedCancelGoalie = null;
 let selectedSubGoalie = null;
@@ -206,12 +217,69 @@ async function login(){
     const res = await fetch(`${API_URL}/api/goalies/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password,rememberMe:true})});
     const data = await res.json().catch(()=>({}));
     if(!res.ok) throw new Error(data.error || 'Invalid password');
-    sessionToken = data.sessionToken; localStorage.setItem(TOKEN_KEY, sessionToken);
+    sessionToken = data.sessionToken; sessionStorage.setItem(TOKEN_KEY, sessionToken);
+    document.getElementById('passwordInput').value='';
+    document.getElementById('passwordInput').type='password';
+    document.getElementById('showRolePassword').checked=false;
+
     showPanel(); await loadData();
   }catch(e){showError('loginError', e.message || 'Login failed');}
 }
 function showPanel(){document.getElementById('loginBox').classList.add('hidden');document.getElementById('goaliePanel').classList.remove('hidden');document.getElementById('logoutBtn').classList.remove('hidden');}
-function logout(){localStorage.removeItem(TOKEN_KEY); sessionToken=''; location.reload();}
+let roleLogoutInProgress = false;
+
+async function logout(){
+
+    if(roleLogoutInProgress) return;
+
+    roleLogoutInProgress = true;
+
+    try{
+
+        const res = await fetch(
+            `${API_URL}/api/goalies/logout`,
+            {
+                method:'POST',
+                credentials:'same-origin',
+                headers:{
+                    'Content-Type':'application/json',
+                    'Authorization':'Bearer '+sessionToken
+                },
+                body:'{}',
+                cache:'no-store',
+                signal:AbortSignal.timeout(10000)
+            }
+        );
+
+        if(!res.ok && res.status !== 401){
+
+            const data = await res.json().catch(()=>({}));
+
+            throw new Error(
+                data.error ||
+                'Could not log out. Please try again.'
+            );
+        }
+
+        sessionStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(TOKEN_KEY);
+
+        sessionToken = '';
+
+        location.reload();
+
+    }catch(err){
+
+        alert(
+            err.message ||
+            'Logout failed. Please try again.'
+        );
+
+    }finally{
+
+        roleLogoutInProgress = false;
+    }
+}
 function goalieName(g){return `${g.firstName||''} ${g.lastName||''}`.trim();}
 function renderCard(g, kind){
   const classes = `card ${kind||''}`;
@@ -346,7 +414,48 @@ function showResult(data){
   box.innerHTML=`<strong>${escapeHtml(goalieName(g))} is now subbed in${g.team?' on Team '+escapeHtml(g.team):''}.</strong><div class="sms-box">${escapeHtml(body)}</div>${href?`<a class="sms-link flashing-notify" href="${href}">Notify ${escapeHtml(goalieName(g))} Now!</a>`:''}`;
   box.scrollIntoView({behavior:'smooth',block:'start'});
 }
-if(sessionToken){showPanel();loadData();}
+
+async function restoreRoleSession(){
+    if(sessionToken){
+        showPanel();
+        await loadData();
+        return;
+    }
+
+    try{
+        const res = await fetch(
+            `${API_URL}/api/goalies/resume-session`,
+            {
+                method:'POST',
+                credentials:'same-origin',
+                headers:{
+                    'Content-Type':'application/json'
+                },
+                body:'{}',
+                cache:'no-store'
+            }
+        );
+
+        if(!res.ok) return;
+
+        const data = await res.json();
+
+        if(!data.success || !data.sessionToken) return;
+
+        sessionToken = data.sessionToken;
+
+        sessionStorage.setItem(TOKEN_KEY,sessionToken);
+
+        showPanel();
+        await loadData();
+
+    }catch(err){
+        console.warn('Session recovery unavailable');
+    }
+}
+
+restoreRoleSession();
+
 let goaliePollInFlight=false;
 setInterval(async()=>{
   if(!sessionToken || document.hidden || goaliePollInFlight) return;

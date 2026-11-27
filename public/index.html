@@ -1204,12 +1204,6 @@
             display: inline;
         }
 
-
-/* Flash available places only after roster release; respect reduced motion. */
-@keyframes hockeySpotFlash { 0%,49.9% { opacity:1; } 50%,100% { opacity:0; } }
-.announcement-spots.spots-flash { animation:hockeySpotFlash 1s steps(1,end) infinite; }
-@media (prefers-reduced-motion:reduce) { .announcement-spots.spots-flash { animation:none; } }
-
         .announcement-spots.available {
             color: #2e7d32;
         }
@@ -2001,6 +1995,65 @@
 </style>
 
 
+
+
+<style id="cancellation-deadline-style">
+
+#rosterNotice #cancellationDeadlineNotice {
+    color: #ff4141 !important;
+    text-align: left !important;
+    white-space: normal !important;
+    margin: 3px 0 0 !important;
+    padding: 0 !important;
+    animation: cancellationDeadlinePulse 1.6s ease-in-out infinite;
+}
+
+#rosterNotice #cancellationDeadlineNotice[hidden] {
+    display: none !important;
+}
+
+#rosterNotice #cancellationDeadlineNotice strong {
+    display: inline !important;
+    font: inherit !important;
+    color: inherit !important;
+}
+
+#rosterNotice #cancellationDeadlineNotice::before {
+    color: inherit !important;
+}
+
+#rosterNotice .countdown-details:has(
+    #cancellationDeadlineNotice:not([hidden])
+) {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    min-width: 0;
+}
+
+#rosterNotice .countdown-details > .roster-link {
+    position: static !important;
+    inset: auto !important;
+    transform: none !important;
+    align-self: flex-end !important;
+    margin: 8px 0 0 auto !important;
+    max-width: 100%;
+}
+
+@keyframes cancellationDeadlinePulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #rosterNotice #cancellationDeadlineNotice {
+        animation: none;
+    }
+}
+
+</style>
+
+
 <style id="target-countdown-final-match">
 /* Final countdown card treatment matched to selected hockey mockup */
 #rosterNotice.roster-notice{
@@ -2553,6 +2606,21 @@
 }
 </style>
 
+
+<style>
+@keyframes hockeySpotFlash {
+  0%, 49.9% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+.announcement-spots.spots-flash {
+  animation: hockeySpotFlash 1s steps(1, end) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .announcement-spots.spots-flash {
+    animation: none;
+  }
+}
+</style>
 </head>
 <body>
 
@@ -2564,7 +2632,7 @@
     <div class="announcement-bulletin" id="announcementBulletin">
         <img id="announcementThumb" class="announcement-thumb" alt="Announcement">
         <div class="announcement-copy">
-            <strong id="rosterCancellationNotice">Attention: Last-minute cancellations are subject to the cancellation cutoff set in Game Setup. 'Cancel' button will not be available thereafter. Please do not message me to cancel. No show owes.</strong>
+            <strong id="rosterCancellationNotice">Attention: Online cancellation closes at the posted cancellation deadline. 'Cancel' button will not be available thereafter. Please do not message me to cancel. No show owes.</strong>
             <span id="announcementText">&nbsp;</span>
         </div>
     </div>
@@ -3814,7 +3882,7 @@ function updateCalculatedRating() {
             const generalEnabled = !!data.announcementEnabled;
             const generalText = String(data.announcementText || '').trim();
             const rosterText = String(data.rosterReleaseAnnouncementText || '').trim();
-            const defaultRosterText = "Etransfer: okosoff@outlook.com\n{spots}\n{joinMessage}";
+            const defaultRosterText = "Etransfer: payments@example.com\n{spots}\n{joinMessage}";
             const images = Array.isArray(data.announcementImages) ? data.announcementImages : [];
             const image = (generalEnabled && images.length) ? String(images[0] || '').trim() : '';
             const hasGeneralAnnouncement = generalEnabled && (!!generalText || !!image);
@@ -3827,12 +3895,16 @@ function updateCalculatedRating() {
             const shouldShow = isRosterAnnouncement || hasGeneralAnnouncement;
 
             if (rosterNoticeEl) {
-                const cutoff = Number(data.cancellationCutoffHours);
-                if (Number.isFinite(cutoff)) {
-                    const cutoffText = Number.isInteger(cutoff) ? String(cutoff) : String(cutoff).replace(/\.0+$/, '');
-                    const hourWord = cutoff === 1 ? 'hour' : 'hours';
-                    rosterNoticeEl.textContent = `Attention: Last-minute cancellations must be made at least ${cutoffText} ${hourWord} before game time. 'Cancel' button will not be available thereafter. Please do not message me to cancel. No show owes.`;
-                }
+                const deadline =
+                    data.cancellationDeadlineNotice;
+
+                const deadlineLabel =
+                    deadline?.label || 'Unavailable';
+
+                rosterNoticeEl.textContent =
+                    data.cancellationAllowedNow === true
+                    ? `Cancellation deadline: ${deadlineLabel}. Cancel before this deadline. No-show owes.`
+                    : `Online cancellation is closed. Cancellation deadline: ${deadlineLabel}. No-show owes.`;
                 rosterNoticeEl.style.display = isRosterAnnouncement ? '' : 'none';
             }
 
@@ -4316,6 +4388,70 @@ function updateCalculatedRating() {
                             hour12: true
                         }).format(new Date(countdownTargetIso)).replace(' at ', ' • ') + ' ET'
                         : countdownTargetFallback;
+
+                // BEGIN CANCELLATION DEADLINE DISPLAY
+
+                const deadlineMeta = document.getElementById('rosterMeta');
+
+                let deadlineNotice = document.getElementById(
+                    'cancellationDeadlineNotice'
+                );
+
+                if (!deadlineNotice && deadlineMeta) {
+                    deadlineNotice = document.createElement('div');
+                    deadlineNotice.id = 'cancellationDeadlineNotice';
+                    deadlineNotice.className = 'roster-meta';
+                    deadlineNotice.hidden = true;
+
+                    const heading = document.createElement('strong');
+                    heading.id = 'cancellationDeadlineHeading';
+
+                    const deadlineDate = document.createElement('strong');
+                    deadlineDate.id = 'cancellationDeadlineDate';
+
+                    deadlineNotice.append(heading, deadlineDate);
+
+                    deadlineMeta.insertAdjacentElement(
+                        'afterend', deadlineNotice
+                    );
+                }
+
+                if (deadlineNotice) {
+                    const deadline = data.cancellationDeadlineNotice;
+
+                    deadlineNotice.hidden =
+                        !!rosterReleased || !deadline?.label;
+
+                    if (!deadlineNotice.hidden) {
+                        document.getElementById(
+                            'cancellationDeadlineHeading'
+                        ).textContent = deadline.passed
+                            ? 'Cancellation Deadline Passed: '
+                            : 'Cancellation Deadline: ';
+
+                        document.getElementById(
+                            'cancellationDeadlineDate'
+                        ).textContent = deadline.label;
+                    }
+                }
+
+                const deadlineDetails = deadlineMeta?.parentElement;
+                const deadlineLink = deadlineMeta
+                    ?.closest('.countdown-content')
+                    ?.querySelector('.roster-link');
+
+                if (deadlineDetails && deadlineLink && deadlineNotice) {
+                    if (!deadlineNotice.hidden) {
+                        if (deadlineLink.parentElement !== deadlineDetails) {
+                            deadlineDetails.appendChild(deadlineLink);
+                        }
+                    } else if (deadlineLink.parentElement === deadlineDetails) {
+                        deadlineDetails.after(deadlineLink);
+                    }
+                }
+
+                // END CANCELLATION DEADLINE DISPLAY
+
                 renderRosterCountdown();
                 
                 if (rosterReleased) {
@@ -4415,24 +4551,10 @@ function updateCalculatedRating() {
         
         async function loadRegisteredPlayers() {
             try {
-                const res = await fetch(`${API_URL}/api/admin/players`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password: 'public_view' })
-                });
-
-                if (!res.ok) {
-                    const statusRes = await fetch(`${API_URL}/api/status`);
-                    const statusData = await statusRes.json();
-
-                    if (statusData.players) {
-                        renderPlayers(statusData.players);
-                    }
-                    return;
-                }
-
+                const res = await fetch(`${API_URL}/api/status`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
-                renderPlayers(data.players);
+                renderPlayers(data.players || []);
             } catch (err) {
                 console.error("Error loading players:", err);
             }
@@ -5079,7 +5201,7 @@ function updateCalculatedRating() {
         </div>
     </div>
 
-    <div class="copyright-footer">© 2026 Phan Anthony Ly. All Rights Reserved.</div>
+    <div class="copyright-footer">© 2026 <a href="https://pcmedic8.ddnsgeek.com" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none;">Phan Anthony Ly</a>. All Rights Reserved.</div>
 </body>
 </html>
 

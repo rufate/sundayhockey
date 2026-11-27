@@ -5,6 +5,475 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>Admin - Phan's Hockey</title>
+
+
+
+
+
+<style id="admin-unified-text-colour">
+
+@layer adminTextColour {
+
+    :root {
+        --admin-text-colour: #ffffff;
+    }
+
+    body {
+        color: var(--admin-text-colour) !important;
+    }
+
+    :where(
+        h1, h2, h3, h4, h5,
+        label, p, summary, small,
+        input, select, textarea, option,
+        th, td,
+        .section-header,
+        .mobile-collapse-title,
+        .admin-collapsible-title,
+        .admin-ui-collapsible-title,
+        .schedule-title,
+        .schedule-label,
+        .schedule-label2,
+        .schedule-hint,
+        .schedule-info,
+        .game-setup-help,
+        .custom-title-note,
+        .title-preview,
+        .current-arena-display,
+        .game-setup-preview-line,
+        .game-rules-editor-subtitle,
+        .control-input,
+        .status-display,
+        .player-name-main,
+        .player-phone-sub,
+        .player-time-sub,
+        .count-label,
+        .count-value,
+        .payment-stat-label,
+        .payment-stat-value,
+        .snapshot-stat-label,
+        .snapshot-stat-value,
+        .snapshot-pro-subtitle,
+        .snapshot-meta-item,
+        .snapshot-compact-title,
+        .snapshot-compact-sub,
+        .snapshot-compact-item,
+        .snapshot-mini,
+        .snapshot-preview-notes,
+        .snapshot-preview-box .k,
+        .snapshot-preview-box .v,
+        .regular-skater-meta,
+        .regular-summary-note,
+        .team-rebalance-note,
+        .compact-code-note,
+        .spare-goalie-rating-note,
+        .spare-goalie-rating-meta,
+        .quick-goalie-list-item span,
+        .admin-section-live-summary,
+        .admin-collapsible-live-summary,
+        .admin-collapsible-hint,
+        .admin-ui-collapse-hint,
+        .mobile-collapse-summary,
+        .registered-title-main,
+        .registered-title-count,
+        .admin-weekly-status-label,
+        .admin-weekly-status-value,
+        .admin-weekly-status-arena,
+        .picker-summary,
+        .clock-help,
+        .preset-copy,
+        .preset-help,
+        .preset-note,
+        .preset-empty,
+        .preset-card,
+        .preset-history-item,
+        .table-note-muted,
+        .copyright-footer
+    ):not(:where(
+        button,
+        [role="button"],
+        .success-message,
+        .error-message,
+        .manual-override-warning,
+        .maintenance-bulletin,
+        .security-notice,
+        .roster-released,
+        .roster-pending,
+        .announcement-status,
+        .maintenance-status,
+        .goalie-badge,
+        .protected-badge,
+        .cancelled-badge,
+        .late-badge,
+        .snapshot-badge,
+        .locked-time-chip,
+        .game-rules-editor-title
+    )):not(:where(
+        [style*="color:"],
+        [style*="color :"]
+    )) {
+        color: var(--admin-text-colour) !important;
+    }
+
+    #androidTextMessage,
+    #rosterTextExportPreview {
+        color: #000000 !important;
+        background: #ffffff !important;
+        -webkit-text-fill-color: #000000 !important;
+        color-scheme: light;
+    }
+
+    #androidTextMessage::placeholder {
+        color: #666666 !important;
+        -webkit-text-fill-color: #666666 !important;
+        opacity: 1;
+    }
+
+    input::placeholder,
+    textarea::placeholder {
+        color: #dddddd !important;
+        opacity: 1;
+    }
+}
+
+/* Preserve readability in native dropdown menus. */
+select option {
+    background-color: #333333;
+    color: #ffffff;
+}
+
+</style>
+
+<style id="admin-unified-typography">
+
+/*
+ * CENTRAL ADMIN PORTAL TYPOGRAPHY
+ * Shared typography tokens for desktop and mobile.
+ * Existing colours, geometry and functionality retained.
+ */
+
+@layer adminTypography {
+
+    :root {
+        --admin-font:
+            'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+
+        --admin-title: 1.18rem;
+        --admin-heading: 0.92rem;
+        --admin-body: 0.875rem;
+        --admin-input: 0.875rem;
+        --admin-button: 0.80rem;
+        --admin-help: 0.75rem;
+        --admin-table: 0.75rem;
+        --admin-player: 0.80rem;
+        --admin-phone: 0.68rem;
+        --admin-time: 0.62rem;
+        --admin-badge: 0.68rem;
+        --admin-action: 0.68rem;
+        --admin-stat: 1.18rem;
+    }
+
+    @media (max-width: 768px) {
+        :root {
+            --admin-title: 1.06rem;
+            --admin-heading: 0.875rem;
+            --admin-button: 0.75rem;
+            --admin-action: 0.52rem;
+            --admin-stat: 1.06rem;
+        }
+    }
+
+    body {
+        font-family: var(--admin-font) !important;
+        font-size: var(--admin-body) !important;
+    }
+
+    /* MAIN PORTAL TITLE */
+
+    h1 {
+        font-size: var(--admin-title) !important;
+        font-weight: 700 !important;
+        line-height: 1.2 !important;
+    }
+
+    /* ALL SECTION AND COLLAPSIBLE HEADINGS */
+
+    :where(
+        h2, h3, h4,
+        summary,
+        .section-header,
+        .schedule-title,
+        .mobile-collapse-title,
+        .admin-collapsible-title,
+        .admin-ui-collapsible-title,
+        .registered-title-main,
+        .game-rules-editor-title,
+        .snapshot-compact-title,
+        .snapshot-preview-title,
+        .quick-goalie-manager-title,
+        .payment-slider-title,
+        .clock-modal-title,
+        .preset-section-title
+    ) {
+        font-size: var(--admin-heading) !important;
+        font-weight: 700 !important;
+        line-height: 1.25 !important;
+    }
+
+    /* STANDARD FIELD LABELS AND BODY TEXT */
+
+    :where(
+        label,
+        p,
+        .title-control-group label,
+        .game-setup-section label,
+        .schedule-label,
+        .team-rebalance-grid label,
+        .goalie-rating label,
+        .goalie-checkbox-wrapper label,
+        .compact-weekly-code-editor label,
+        .maintenance-label,
+        .game-rules-editor-subtitle,
+        .current-arena-display,
+        .game-setup-preview-line,
+        .title-preview,
+        .status-display,
+        .snapshot-meta-item,
+        .snapshot-compact-item,
+        .regular-skater-meta,
+        .preset-copy,
+        .preset-status,
+        .preset-card,
+        .preset-history-item,
+        .preset-empty,
+        #upcomingGamePresets
+    ) {
+        font-size: var(--admin-body) !important;
+        line-height: 1.35 !important;
+    }
+
+    /* INPUTS, SELECTS AND TEXT AREAS */
+
+    :where(
+        input,
+        select,
+        textarea,
+        .control-input,
+        .custom-title-input,
+        .game-rules-input,
+        .history-select
+    ) {
+        font-family: var(--admin-font) !important;
+        font-size: var(--admin-input) !important;
+    }
+
+    /* STANDARD BUTTONS */
+
+    :where(
+        button,
+        .control-btn,
+        .logout-btn,
+        .restore-btn,
+        .export-btn,
+        .delete-btn,
+        .update-title-btn,
+        .update-arena-btn,
+        .add-btn,
+        .add-goalies-btn,
+        .add-backup-btn,
+        .add-fly-btn,
+        .compact-save-btn,
+        .remove-btn,
+        .promote-btn,
+        .time-trigger,
+        .payment-slider-preset
+    ):not(:where(
+        .admin-account-btn,
+        .arena-add-btn,
+        .clock-number,
+        .clock-pill,
+        .compact-pay-plus,
+        .compact-pay-minus,
+        .admin-collapse-arrow,
+        .admin-ui-collapse-arrow,
+        .mobile-collapse-chevron
+    )) {
+        font-family: var(--admin-font) !important;
+        font-size: var(--admin-button) !important;
+        font-weight: 700 !important;
+        line-height: 1.2 !important;
+    }
+
+    /* SECONDARY INFORMATION AND HELP TEXT */
+
+    :where(
+        small,
+        .schedule-info,
+        .schedule-label2,
+        .schedule-hint,
+        .game-setup-help,
+        .custom-title-note,
+        .team-rebalance-note,
+        .security-notice,
+        .regular-summary-note,
+        .compact-code-note,
+        .goalie-helper,
+        .spare-goalie-rating-note,
+        .spare-goalie-rating-meta,
+        .snapshot-pro-subtitle,
+        .snapshot-preview-notes,
+        .snapshot-compact-sub,
+        .snapshot-compact-fingerprint,
+        .snapshot-mini,
+        .snapshot-stat-label,
+        .snapshot-preview-box .k,
+        .count-label,
+        .payment-stat-label,
+        .mobile-collapse-summary,
+        .admin-collapsible-hint,
+        .admin-ui-collapse-hint,
+        .admin-section-live-summary,
+        .admin-collapsible-live-summary,
+        .registered-title-count,
+        .admin-weekly-status-label,
+        .picker-summary,
+        .clock-help,
+        .preset-help,
+        .preset-note,
+        .table-note-muted,
+        .copyright-footer
+    ) {
+        font-size: var(--admin-help) !important;
+        line-height: 1.35 !important;
+    }
+
+    /* WARNINGS AND CONFIRMATION MESSAGES */
+
+    :where(
+        .success-message,
+        .error-message,
+        .manual-override-warning,
+        .delete-result
+    ) {
+        font-size: var(--admin-body) !important;
+    }
+
+    /* TABLES */
+
+    :where(table, th, td) {
+        font-size: var(--admin-table) !important;
+    }
+
+    :where(th) {
+        font-weight: 700 !important;
+    }
+
+    /* REGISTERED PLAYERS, WAITLIST AND CANCELLATIONS */
+
+    :where(
+        .player-name-main,
+        #playerList .player-name-main,
+        #waitlistList .player-name-main
+    ) {
+        font-size: var(--admin-player) !important;
+        font-weight: 700 !important;
+        line-height: 1.08 !important;
+    }
+
+    :where(
+        .player-phone-sub,
+        #playerList .player-phone-sub,
+        #waitlistList .player-phone-sub
+    ) {
+        font-size: var(--admin-phone) !important;
+        line-height: 1.1 !important;
+    }
+
+    :where(
+        .player-time-sub,
+        .locked-time-chip,
+        #playerList .player-time-sub,
+        #waitlistList .player-time-sub
+    ) {
+        font-size: var(--admin-time) !important;
+        line-height: 1.1 !important;
+    }
+
+    /* MATCH COMPACT PLAYER CONTROLS */
+
+    :where(
+        #playerList .rating-pill-input,
+        #playerList input[id^="rating-"],
+        #playerList .compact-pay-main
+    ) {
+        font-size: var(--admin-table) !important;
+        font-weight: 700 !important;
+    }
+
+    :where(
+        #playerList .regular-toggle-btn,
+        #playerList .registered-action-stack button,
+        #playerList .notify-player-btn,
+        #playerList .remove-btn,
+        #waitlistList .promote-btn,
+        #waitlistList .remove-btn,
+        #waitlistList .bypass-btn,
+        .waitlist-section .action-stack button,
+        .cancellations-section .control-btn
+    ) {
+        font-size: var(--admin-action) !important;
+        font-weight: 700 !important;
+        line-height: 1 !important;
+    }
+
+    /* STATUS BADGES */
+
+    :where(
+        .goalie-badge,
+        .protected-badge,
+        .cancelled-badge,
+        .late-badge,
+        .snapshot-badge,
+        .announcement-status
+    ) {
+        font-size: var(--admin-badge) !important;
+        font-weight: 700 !important;
+    }
+
+    /* SUMMARY COUNTERS */
+
+    :where(
+        .count-value,
+        .payment-stat-value,
+        .snapshot-stat-value,
+        .snapshot-preview-box .v,
+        .total-paid-display
+    ) {
+        font-size: var(--admin-stat) !important;
+        font-weight: 700 !important;
+    }
+
+    /* MATCH GAME PRESETS TO GAME SETUP */
+
+    :where(
+        .game-setup-section details,
+        #upcomingGamePresets
+    ) {
+        font-size: var(--admin-body) !important;
+        line-height: 1.35 !important;
+    }
+
+    :where(
+        .game-setup-section details > summary,
+        #upcomingGamePresets summary
+    ) {
+        font-size: var(--admin-heading) !important;
+        font-weight: 700 !important;
+    }
+}
+
+</style>
+
 <style>
         :root {
             --bg-color: #1a1a1a;
@@ -1936,6 +2405,9 @@
                 font-size: 0.82rem !important;
             }
         }
+
+
+
 
 </style>
 <style>
@@ -5987,6 +6459,94 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 }
 </style>
 </style>
+
+<style>
+/* RELEASED ROSTER ADMIN SIMPLIFICATION */
+#lateRosterAdminPanel,
+#releasedRosterSwapPanel,
+#teamRebalanceBox {
+    display: none !important;
+}
+</style>
+
+
+<style>
+/* ANNOUNCEMENT DARK MODE CORRECTION */
+
+#announcementText,
+#rosterReleaseAnnouncementText {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    min-height: 125px !important;
+    box-sizing: border-box !important;
+    background: #17263b !important;
+    color: #ffffff !important;
+    -webkit-text-fill-color: #ffffff !important;
+    caret-color: #ffffff !important;
+    border: 1px solid #52657d !important;
+    border-radius: 7px !important;
+    padding: 12px !important;
+    font-size: 14px !important;
+    line-height: 1.5 !important;
+    resize: vertical !important;
+    opacity: 1 !important;
+    color-scheme: dark;
+}
+
+#announcementText::placeholder,
+#rosterReleaseAnnouncementText::placeholder {
+    color: #aebed1 !important;
+    -webkit-text-fill-color: #aebed1 !important;
+    opacity: 1 !important;
+}
+
+#announcementText:focus,
+#rosterReleaseAnnouncementText:focus {
+    border-color: #60a5fa !important;
+    outline: 2px solid #60a5fa !important;
+    outline-offset: 1px;
+}
+
+.compact-announcement-control .announcement-compact-grid {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 12px !important;
+}
+
+.compact-announcement-control .message-box {
+    min-width: 0 !important;
+}
+
+.compact-announcement-control .announcement-side-stack {
+    grid-column: 1 / -1 !important;
+}
+
+.compact-announcement-control #announcementImageUpload {
+    width: 100% !important;
+    box-sizing: border-box !important;
+}
+
+.compact-announcement-control .message-box:has(
+    #announcementImagePreview:not(.visible)
+),
+.compact-announcement-control .message-box:has(
+    #announcementImagePreview:not([src])
+),
+.compact-announcement-control .message-box:has(
+    #announcementImagePreview[src=""]
+) {
+    display: none !important;
+}
+
+@media (max-width: 700px) {
+    .compact-announcement-control .announcement-compact-grid {
+        grid-template-columns: minmax(0, 1fr) !important;
+    }
+}
+</style>
+
 </head>
 <body class="admin-layout-option-1">
 <!-- MAINTENANCE BULLETIN - Shows when activated -->
@@ -5996,19 +6556,23 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 <div class="container" id="loginBox">
 <h1>Admin Portal</h1>
 <p style="text-align:center; color:#888;">Phan's Hockey</p>
-<input id="adminPass" placeholder="Enter Render ADMIN_PASSWORD" type="password"/>
+<input id="adminPass" placeholder="Enter Admin password" type="password"/>
+<div id="hockeyMfaLoginField" style="display:none;margin:8px 0;"><label for="hockeyMfaLoginCode">Authenticator code or recovery code</label><input id="hockeyMfaLoginCode" type="text" inputmode="text" autocomplete="one-time-code" maxlength="32" placeholder="6-digit code" style="width:100%;"/></div>
 <div style="display:flex; align-items:center; gap:3px; margin-top:4px; margin-bottom:4px; color:#bbb; font-size:0.95rem; flex-wrap:wrap;">
 <input id="showAdminPass" style="width:auto; margin:0;" type="checkbox"/>
 <label for="showAdminPass" style="cursor:pointer;">Show password</label>
 <span style="opacity:.45;">•</span>
 <input checked="" id="rememberDevice" style="width:auto; margin:0;" type="checkbox"/>
-<label for="rememberDevice" style="cursor:pointer;">Remember this device for 30 days</label>
+<label for="rememberDevice" style="cursor:pointer;">Keep Admin session (up to 24 hours)</label><span style="opacity:.45;">•</span><input checked="" id="trustMfaDevice" style="width:auto;margin:0;" type="checkbox"/><label for="trustMfaDevice" style="cursor:pointer;">Trust MFA on this browser for 30 days</label>
+</div>
+<div style="display:flex;align-items:center;gap:8px;margin:12px 0;color:#ddd;">
+<input checked id="stayLoggedIn" type="checkbox" style="width:auto;margin:0;"/>
+<label for="stayLoggedIn" style="cursor:pointer;">Stay logged in until I log out</label>
 </div>
 <button onclick="login()" style="width:100%;border-spacing:0;">Access Dashboard</button>
 <p id="errorMsg" style="color:#ff4444; text-align:center; display:none;">Wrong Password</p>
 </div>
 <div class="container admin-panel" id="adminPanel">
-
 <div class="admin-account-menu">
     <div class="admin-account-wrap">
         <button aria-expanded="false" aria-label="Account menu" class="admin-account-btn" id="adminAccountMenuBtn" onclick="toggleAdminAccountMenu(event)" type="button">👤</button>
@@ -6084,13 +6648,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 <button class="arena-add-btn" type="button" onclick="deleteArenaOption()" title="Delete selected arena">−</button>
 </div>
 </div>
-<div class="title-control-group">
-<label for="cancellationCutoffHoursInput">Cancellation cutoff</label>
-<div style="display:flex; align-items:center; gap:8px;">
-<input class="control-input" id="cancellationCutoffHoursInput" min="0" max="72" step="0.5" type="number" value="3" style="max-width:120px;"/>
-<span class="custom-title-note" style="margin:0;">hours before game time</span>
-</div>
-</div>
+<input type="hidden" id="cancellationDeadlineDisplay" value=""/>
 </div>
 <div class="game-setup-preview-line">
 <strong>Preview:</strong>
@@ -6111,6 +6669,90 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 </div>
 <div class="game-setup-savebar">
 <button class="update-title-btn" id="updateGameSetupBtn" onclick="updateGameSetup()">Save Game Setup</button>
+<details id="upcomingGamePresets"
+ style="width:100%;flex-basis:100%;grid-column:1/-1;margin-top:16px;padding:12px;border:1px solid #888;border-radius:8px;"
+ ontoggle="if(this.open) loadVenuePresets()">
+ <summary style="font-weight:bold;cursor:pointer;">
+    Upcoming Game Presets
+ </summary>
+ <div style="margin-top:12px;">
+    <p>Regular arena: <strong id="presetRegularArena">--</strong></p>
+    <p>Regular time: <strong id="presetRegularTime">--</strong></p>
+    <p>Preset future game dates, times and venues without changing the current game.</p>
+
+    <p id="presetEditingLabel"
+      style="color:#ff9800;font-weight:bold;" hidden></p>
+    <label for="presetGameDate">Original Game Date</label>
+    <input type="date" id="presetGameDate"
+      onchange="clearPresetSchedulePreview()" 
+      style="width:100%;margin:6px 0 12px;">
+
+    <label for="presetActualGameDate">New Game Date</label>
+    <input type="date" id="presetActualGameDate"
+      onchange="clearPresetSchedulePreview()"
+      style="width:100%;margin:6px 0 4px;">
+
+    <p class="preset-help">
+      Leave blank to keep the original game date.
+    </p>
+
+    <label for="presetGameTimeTrigger">Game Time</label>
+    <input type="hidden" id="presetGameTime" value="">
+    <div class="enhanced-datetime" style="margin:6px 0 4px;">
+      <button type="button" class="time-trigger"
+        id="presetGameTimeTrigger"
+        style="width:100%;"
+        onclick="clearPresetSchedulePreview(); openClockModal('presetGameTime')" >
+        Select time
+      </button>
+    </div>
+    <p style="font-size:0.85em;">
+      Leave time blank to use the regular game time.
+      <button type="button"
+        onclick="clearPresetSchedulePreview(); clearPresetGameTime()">
+        Use Regular Time
+      </button>
+    </p>
+    <label for="presetGameArena">Arena</label>
+    <select id="presetGameArena"
+      style="width:100%;margin:6px 0 12px;"></select>
+
+    <button type="button"
+      onclick="saveVenuePreset('preview')">
+      Preview Schedule
+    </button>
+
+    <div id="presetSchedulePreview"
+      hidden
+      role="status"
+      aria-live="polite"
+      style="margin:12px 0;padding:12px;border:1px solid #888;border-radius:8px;">
+    </div>
+
+    <button type="button" class="update-title-btn" 
+      id="presetSaveButton"
+      onclick="saveVenuePreset()">Save Game Preset</button>
+
+    <button type="button" id="presetCancelEditButton"
+      onclick="cancelVenuePresetEdit()" hidden>
+      Cancel Edit
+    </button>
+
+    <button type="button"
+      onclick="loadVenuePresets()">Refresh</button>
+
+    <p id="presetStatusMessage" role="status"
+      aria-live="polite"></p>
+
+    <h4>Scheduled Presets and History</h4>
+    <div id="presetGameList"></div>
+
+    <p style="font-size:0.85em;">
+      Regular game time and venue resume automatically when no preset exists.
+    </p>
+ </div>
+</details>
+
 </div>
 <div class="player-spots-inline-section">
 <h4>🔧 Player Spots</h4>
@@ -6195,7 +6837,35 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 <div class="schedule-row">
 <div class="schedule-field">
 <div class="schedule-label2">Release at</div>
-<input class="control-input" id="rosterReleaseAt" type="datetime-local"/>
+
+
+<input class="control-input"
+       id="rosterReleaseAt" type="datetime-local"/>
+
+<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;">
+    <button type="button"
+            class="control-btn"
+            id="saveReleaseOverrideBtn"
+            onclick="saveReleaseOverride(false)">
+        Save release time
+    </button>
+
+    <button type="button"
+            class="control-btn"
+            id="restoreReleaseDefaultBtn"
+            onclick="saveReleaseOverride(true)">
+        Restore automatic default
+    </button>
+</div>
+
+<div id="automaticRosterReleaseNote"
+     style="font-size:0.85em;margin-top:8px;line-height:1.4;"
+     aria-live="polite">
+    Default: five hours before game time.
+    Cancellation cutoff follows release time.
+</div>
+
+
 </div>
 </div>
 <div class="schedule-hint">Repeats weekly in ET using the weekday and time you selected.</div>
@@ -6244,7 +6914,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 </div>
 <div class="message-box message-box-main">
 <label for="rosterReleaseAnnouncementText">Roster Release Auto-Message</label>
-<textarea id="rosterReleaseAnnouncementText" placeholder="Etransfer: okosoff@outlook.com
+<textarea id="rosterReleaseAnnouncementText" placeholder="Etransfer: payments@example.com
 {spots}
 {joinMessage}" rows="5"></textarea>
 </div>
@@ -6346,7 +7016,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 <div id="latePlayerTeamWrap" style="display:none; margin:10px 0; padding:12px; border:1px solid #4CAF50; border-radius:10px; background:rgba(76,175,80,0.12);">
 <label style="display:block; color:#8fd18f; font-weight:700; margin-bottom:6px;">Roster released — place late player on team:</label>
 <select id="latePlayerTeam">
-<option value="">Auto-suggest / choose team</option>
+<option value="">Automatic - Best Team Balance</option>
 <option value="White">Team White</option>
 <option value="Dark">Team Dark</option>
 </select>
@@ -6488,27 +7158,48 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 </div>
 <div class="roster-text-export-box" id="rosterTextExportBox">
 <h4>📱 Mass Text Signup Players</h4>
-<p>Use this anytime to text the current signup list. Android can open a group text directly. iPhone users should copy the numbers, open Messages, tap To, then paste. Protected players and all goalies are automatically excluded.</p>
-<div class="roster-text-export-actions">
-<button class="control-btn" onclick="copySignupIphoneNumbers()" style="background:#111827;">iPhone: Copy for Messages</button>
-<button class="control-btn" onclick="showAndroidTextComposer()" style="background:#8e44ad;">Android: Open Text</button>
-<button class="control-btn" onclick="openUnpaidPaymentReminderSmsDraft()" style="background:#c47f00;">Payment Reminder: Text Unpaid</button>
+<p>Message registered skaters. Goalies, protected players,
+waitlist players and Phan Ly are excluded.
+Maximum 20 unique recipients.</p>
+
+<div id="massTextRecipientCount"
+     style="margin:8px 0;font-weight:700;"
+     aria-live="polite"></div>
+
+<label for="androidTextMessage"
+       style="display:block;font-weight:700;margin-bottom:6px;">
+Custom Group Message
+</label>
+
+<textarea id="androidTextMessage"
+ rows="5"
+ placeholder="Type your group message here..."
+ aria-label="Custom group message"
+ style="width:100%;box-sizing:border-box;padding:9px;border-radius:6px;resize:vertical;color:#000000;background:#ffffff;"></textarea>
+
+<div class="roster-text-export-actions"
+     style="margin-top:10px;">
+<button class="control-btn"
+ onclick="copySignupIphoneNumbers()"
+ style="background:#111827;">
+ iPhone: Copy for Messages
+</button>
+<button class="control-btn"
+ onclick="openSignupSmsDraft()"
+ style="background:#8e44ad;">
+ Android: Open Group Text
+</button>
+<button class="control-btn"
+ onclick="openUnpaidPaymentReminderSmsDraft()"
+ style="background:#c47f00;">
+ Payment Reminder: Text Unpaid
+</button>
 </div>
-<div id="androidTextComposer" style="display:none; margin-top:10px; padding:12px; border:1px solid rgba(255,255,255,.18); border-radius:8px; background:rgba(0,0,0,.18);">
-<label for="androidTextPreset" style="display:block; font-weight:700; margin-bottom:6px;">Predefined Message</label>
-<select id="androidTextPreset" onchange="loadAndroidTextPreset()" aria-label="Android predefined text" style="width:100%; min-height:40px; padding:7px 9px; border-radius:6px; margin-bottom:8px;">
-<option value="gameDayRoster">Game Day Roster</option>
-<option value="gameReminder">Cancel Reminder</option>
-<option value="checkRoster">Roster Locked In</option>
-</select>
-<label for="androidTextMessage" style="display:block; font-weight:700; margin-bottom:6px;">Message</label>
-<textarea id="androidTextMessage" rows="5" style="width:100%; box-sizing:border-box; padding:9px; border-radius:6px; resize:vertical;" aria-label="Editable Android mass text message"></textarea>
-<div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;">
-<button class="control-btn" onclick="openSignupSmsDraft()" style="background:#8e44ad;">Open Group Text</button>
-<button class="control-btn" onclick="hideAndroidTextComposer()" style="background:#555;">Cancel</button>
-</div>
-</div>
-<textarea class="roster-text-export-preview" id="rosterTextExportPreview" placeholder="Signup contact export appears here after players sign up." readonly=""></textarea>
+
+<textarea class="roster-text-export-preview"
+ id="rosterTextExportPreview"
+ style="display:none;color:#000000;background:#ffffff;"
+ readonly></textarea>
 
 </div>
 </div>
@@ -6714,6 +7405,88 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 <div class="delete-result" id="deleteResult"></div>
 </div>
 
+<!-- SECURITY-HARDENING-2026-10-31: only an authenticated admin can rotate role passwords. -->
+<section id="rolePasswordSecurityPanel" style="margin:20px 0;padding:18px;border:1px solid #555;border-radius:12px;background:#252525;color:#fff;">
+  <h3 style="margin:0 0 8px;color:#ff9b47;">Security — Goalie &amp; Payment Passwords</h3>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px;">
+    <div><label for="newGoaliePassword">New Goalie Password</label><input id="newGoaliePassword" type="password" minlength="6" maxlength="128" autocomplete="new-password" placeholder="At least 6 characters" style="width:100%;margin:7px 0;" />
+    <label for="confirmGoaliePassword">Confirm Goalie Password</label><input id="confirmGoaliePassword" type="password" minlength="6" maxlength="128" autocomplete="new-password" style="width:100%;margin:7px 0;" />
+    <button type="button" onclick="changePortalRolePassword('goalie')">Change Goalie Password</button></div>
+    <div><label for="newPaymentPassword">New Payment Password</label><input id="newPaymentPassword" type="password" minlength="6" maxlength="128" autocomplete="new-password" placeholder="At least 6 characters" style="width:100%;margin:7px 0;" />
+    <label for="confirmPaymentPassword">Confirm Payment Password</label><input id="confirmPaymentPassword" type="password" minlength="6" maxlength="128" autocomplete="new-password" style="width:100%;margin:7px 0;" />
+    <button type="button" onclick="changePortalRolePassword('payment')">Change Payment Password</button></div>
+  </div>
+  <div id="rolePasswordSecurityStatus" role="status" style="margin-top:14px;color:#cdeccf;"></div>
+<!-- ADMIN-MFA-V1: setup controls within the existing, optionally collapsible Security section. -->
+<div id="hockeyAdminMfaBox" style="margin-top:18px;padding-top:16px;border-top:1px solid #555;">
+  <h3 style="color:#ff9b47;margin:0 0 8px;">Admin Multi-Factor Authentication (MFA)</h3>
+  <div id="hockeyMfaStatus">Checking MFA status...</div>
+  <label for="hockeyMfaCurrentPassword">Current Admin password</label>
+  <input id="hockeyMfaCurrentPassword" type="password" autocomplete="current-password" placeholder="Required to change MFA settings" style="width:100%;max-width:380px;margin:6px 0;"/>
+  <div id="hockeyMfaSetupActions">
+    <button type="button" onclick="adminMfaStart()">Set Up Authenticator</button>
+  </div>
+  <div id="hockeyMfaEnroll" style="display:none;padding:12px;border:1px solid #666;border-radius:8px;margin:10px 0;">
+    <p>On Samsung, open your authenticator app, choose <b>Enter a setup key</b>, then select <b>Time based</b>.</p>
+    <p><b>Setup key (do not share):</b> <code id="hockeyMfaSecret" style="overflow-wrap:anywhere;"></code></p>
+    <label for="hockeyMfaEnrollCode">Enter the new six-digit authenticator code</label>
+    <input id="hockeyMfaEnrollCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456" style="width:160px;"/>
+    <button type="button" onclick="adminMfaConfirm()">Verify and Enable MFA</button>
+    <p><small>The setup key expires in 10 minutes if not confirmed.</small></p>
+  </div>
+  <div id="hockeyMfaEnabledActions" style="display:none;margin-top:12px;">
+    <p>For sensitive changes, enter a fresh authenticator or unused recovery code:</p>
+    <label for="hockeyMfaActionCode">Authenticator / recovery code</label>
+    <input id="hockeyMfaActionCode" type="text" inputmode="text" autocomplete="one-time-code" style="max-width:230px;"/>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;">
+      <button type="button" onclick="adminMfaRevoke()">Revoke all trusted devices</button>
+      <button type="button" onclick="adminMfaDisable()">Disable MFA</button>
+    </div>
+  </div>
+  <div id="hockeyMfaRecovery" style="display:none;border:2px solid #ffbb33;padding:12px;margin-top:12px;">
+    <b>Save these recovery codes securely — they will not be shown again:</b>
+    <pre id="hockeyMfaRecoveryCodes" style="white-space:pre-wrap;user-select:text;"></pre>
+    <button type="button" onclick="adminMfaSavedCodes()">I've saved the recovery codes</button>
+  </div>
+  <p id="hockeyMfaFeedback" role="status" style="color:#b5e3bb;"></p>
+</div>
+<!-- ADMIN-PASSWORD-ROTATION-V1: independent of goalie/payment password rules. -->
+<div id="hockeyAdminPasswordRotation" style="margin-top:18px;padding-top:16px;border-top:1px solid #555;">
+  <h3 style="color:#ff9b47;margin:0 0 12px;">Change Admin Password</h3>
+  <p style="color:#ccc;margin:0 0 12px;">Requires your current Admin password and a fresh authenticator code, even on a trusted device. Changing the password signs out all Admin sessions and revokes trusted browsers.</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;max-width:760px;">
+    <div><label for="hpAdminCurrentPassword">Current Admin password</label>
+      <input id="hpAdminCurrentPassword" type="password" autocomplete="current-password" maxlength="128" style="width:100%;margin-top:5px;" /></div>
+    <div><label for="hpAdminNextPassword">New Admin password</label>
+      <input id="hpAdminNextPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" placeholder="At least 12 characters" style="width:100%;margin-top:5px;" /></div>
+    <div><label for="hpAdminConfirmPassword">Confirm new Admin password</label>
+      <input id="hpAdminConfirmPassword" type="password" autocomplete="new-password" minlength="12" maxlength="128" style="width:100%;margin-top:5px;" /></div>
+    <div><label for="hpAdminChangeOtp">New authenticator or recovery code</label>
+      <input id="hpAdminChangeOtp" type="text" autocomplete="one-time-code" maxlength="32" spellcheck="false" style="width:100%;margin-top:5px;" /></div>
+  </div>
+  <button id="hpAdminChangePasswordBtn" type="button" onclick="hockeyChangeAdminPassword()" style="margin-top:12px;">Change Admin Password</button>
+  <div id="hpAdminPasswordChangeStatus" role="status" aria-live="polite" style="margin-top:10px;color:#bce5c2;"></div>
+</div>
+<!-- HOCKEY-IP-LOCK-TOGGLE-V1: Admin-only setting; separate from MFA and Admin password rotation. -->
+<div id="hpIpLockSection" style="margin-top:18px;padding-top:16px;border-top:1px solid #555;">
+  <h3 style="color:#ff9b47;margin:0 0 10px;">IP Login Lockout</h3>
+  <p id="hpIpLockState" role="status" aria-live="polite" style="margin:0 0 12px;color:#cdeccf;">Log in as Admin to view the setting.</p>
+  <label for="hpIpLockEnabled" style="display:flex;align-items:center;gap:10px;cursor:pointer;margin:0 0 12px;">
+    <input type="checkbox" role="switch" id="hpIpLockEnabled" style="width:20px;height:20px;flex:none;" disabled>
+    <strong>Enable 15-minute IP lockout after repeated failed logins</strong>
+  </label>
+  <p style="margin:0 0 12px;color:#ccc;font-size:0.9em;">OFF disables the IP lockout only. Admin passwords and MFA remain required. Turn ON when testing is finished.</p>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;max-width:680px;">
+    <div><label for="hpIpLockPassword">Current Admin password</label>
+      <input type="password" id="hpIpLockPassword" autocomplete="current-password" style="width:100%;margin-top:5px;" maxlength="128"></div>
+    <div><label for="hpIpLockMfaCode">Fresh MFA code (if MFA is enabled)</label>
+      <input type="text" id="hpIpLockMfaCode" autocomplete="one-time-code" style="width:100%;margin-top:5px;" maxlength="32" inputmode="text" spellcheck="false"></div>
+  </div>
+  <button id="hpIpLockSave" type="button" onclick="hockeySaveIpLock()" style="margin-top:12px;" disabled>Apply IP Lockout Setting</button>
+  <div id="hpIpLockFeedback" role="status" aria-live="polite" style="margin-top:10px;color:#cdeccf;"></div>
+</div>
+</section>
+
 </div>
 <script>
         const API_URL = window.location.origin;
@@ -6783,6 +7556,9 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
         }
 
         let sessionToken = getStoredSessionToken();
+        // True only after the server confirms administrator authentication.
+        // Supports both JWT and persistent-cookie sessions.
+        let adminAuthenticated = false;
         let maxGoalies = 2;
 
         function getAdminHeaders(extra = {}) {
@@ -6796,6 +7572,46 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
             nextOptions.headers = getAdminHeaders(options.headers || {});
             return fetch(url, nextOptions);
         }
+        // SECURITY-HARDENING-2026-10-31
+        async function changePortalRolePassword(role) {
+            const title = role === 'goalie' ? 'Goalie' : 'Payment';
+            const newBox = document.getElementById(`new${title}Password`);
+            const confirmBox = document.getElementById(`confirm${title}Password`);
+            const result = document.getElementById('rolePasswordSecurityStatus');
+            result.textContent = '';
+            if (!adminAuthenticated) { result.textContent = 'Please log in as an administrator.'; return; }
+            if (!newBox.value || newBox.value.length < 6 || newBox.value.length > 128) { result.textContent = 'Use 6 to 128 characters.'; return; }
+            if (newBox.value !== confirmBox.value) { result.textContent = 'Passwords do not match.'; return; }
+            if (!window.confirm(`Change the ${role} password and sign out all ${role} users?`)) return;
+            try {
+                const response = await adminFetch(`${API_URL}/api/admin/security/change-role-password`, {
+                    method:'POST', body:JSON.stringify({ role, newPassword:newBox.value })
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || 'Password change failed');
+                newBox.value = ''; confirmBox.value = '';
+                result.textContent = `${title} password changed. Existing ${role} logins have been revoked.`;
+            } catch (err) { result.textContent = err.message || 'Password change failed'; }
+        }
+
+        async function adminDownloadSecure(url, fallbackName) {
+            const response = await adminFetch(url);
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({}));
+                alert(error.error || 'Download failed');
+                return;
+            }
+            const blob = await response.blob();
+            const disposition = response.headers.get('content-disposition') || '';
+            const match = disposition.match(/filename="?([^";]+)"?/i);
+            const filename = match ? match[1] : fallbackName;
+            const href = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = href; link.download = filename;
+            document.body.appendChild(link); link.click(); link.remove();
+            setTimeout(() => URL.revokeObjectURL(href), 5000);
+        }
+
         function pad2(n){ return String(n).padStart(2,'0'); }
 
         function getETNowDate() {
@@ -7070,9 +7886,56 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
             refreshClockUi();
         }
 
+        // BEGIN PRESET ANALOGUE CLOCK
+
+        function syncPresetClockTrigger() {
+            const input = document.getElementById('presetGameTime');
+            const button = document.getElementById('presetGameTimeTrigger');
+
+            if (!input || !button) return;
+
+            const match = input.value.match(/^(\d{2}):(\d{2})$/);
+
+            button.textContent = match
+                ? formatTime12(Number(match[1]), Number(match[2]))
+                : 'Select time';
+        }
+
+        function clearPresetGameTime() {
+            document.getElementById('presetGameTime').value = '';
+            syncPresetClockTrigger();
+        }
+
+        // END PRESET ANALOGUE CLOCK
+
         function openClockModal(targetId) {
             activeClockTargetId = targetId;
             const input = document.getElementById(targetId);
+
+            if (targetId === 'presetGameTime') {
+                const match = input.value.match(/^(\d{2}):(\d{2})$/);
+
+                const regular = parseSelectedDayTime(
+                    venuePresetCache?.regular?.gameTime || ''
+                );
+
+                clockState = {
+                    hour24: match
+                        ? Number(match[1])
+                        : (regular?.hour ?? 12),
+                    minute: match
+                        ? Number(match[2])
+                        : (regular?.minute ?? 0)
+                };
+
+                clockMode = 'hour';
+                renderClockFace();
+                document.getElementById('clockModal')
+                    .classList.add('active');
+
+                return;
+            }
+
             const parsed = parseDatetimeLocalValue(input.value);
             clockState = {
                 hour24: parsed ? parsed.hour : 12,
@@ -7091,6 +7954,17 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 
         function confirmClockSelection() {
             if (!activeClockTargetId) return closeClockModal();
+
+            if (activeClockTargetId === 'presetGameTime') {
+                document.getElementById('presetGameTime').value =
+                    pad2(clockState.hour24) + ':' +
+                    pad2(clockState.minute);
+
+                syncPresetClockTrigger();
+                closeClockModal();
+                return;
+            }
+
             const wrapper = document.querySelector(`.enhanced-datetime[data-target="${activeClockTargetId}"]`);
             if (!wrapper) return closeClockModal();
             wrapper.querySelector('.time-trigger').textContent = formatTime12(clockState.hour24, clockState.minute);
@@ -7273,7 +8147,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 
         async function loadSessionInfo() {
             const el = document.getElementById('securitySessionInfo');
-            if (!el || !sessionToken) return;
+            if (!el || !adminAuthenticated) return;
             try {
                 const res = await adminFetch(`${API_URL}/api/admin/session-info`);
                 if (!res.ok) {
@@ -7294,7 +8168,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 
         async function loadAuditLog() {
             const el = document.getElementById('adminAuditLog');
-            if (!el || !sessionToken) return;
+            if (!el || !adminAuthenticated) return;
             try {
                 const res = await adminFetch(`${API_URL}/api/admin/audit-log?limit=12`);
                 if (!res.ok) {
@@ -7363,7 +8237,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 
         async function loadSystemStatus() {
             const el = document.getElementById('systemMonitorStatus');
-            if (!el || !sessionToken) return;
+            if (!el || !adminAuthenticated) return;
             try {
                 const res = await adminFetch(`${API_URL}/api/admin/system-status`);
                 if (!res.ok) {
@@ -7400,10 +8274,6 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
         }
 
         async function checkSession() {
-            if (!sessionToken) {
-                showLogin();
-                return;
-            }
             try {
                 const res = await adminFetch(`${API_URL}/api/admin/check-session`, {
                     method: 'POST',
@@ -7411,7 +8281,8 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                     body: JSON.stringify({ sessionToken: sessionToken })
                 });
                 const data = await res.json();
-                if (data.loggedIn) {
+                if (res.ok && data.loggedIn) {
+                    adminAuthenticated = true;
                     showDashboard();
                     loadData();
                     loadSettings();
@@ -7425,11 +8296,13 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                     loadSnapshotCatalog();
                     setTimeout(loadHistoryList, 500);
                 } else {
+                    adminAuthenticated = false;
                     clearStoredSessionToken();
                     sessionToken = "";
                     showLogin();
                 }
             } catch (err) {
+                adminAuthenticated = false;
                 console.error("Session check error:", err);
                 showLogin();
             }
@@ -7443,25 +8316,30 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
         function showDashboard() {
             document.getElementById('loginBox').style.display = 'none';
             document.getElementById('adminPanel').style.display = 'block';
+            if (typeof refreshAdminMfaStatus === 'function') refreshAdminMfaStatus();
         }
 
         async function login() {
             try {
                 const pass = document.getElementById('adminPass').value;
                 const rememberMe = document.getElementById('rememberDevice').checked;
+                const stayLoggedIn = document.getElementById('stayLoggedIn').checked;
                 const errorMsg = document.getElementById('errorMsg');
                 errorMsg.style.display = 'none';
 
                 const res = await fetch(`${API_URL}/api/admin/login`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password: pass, rememberMe })
+                    body: JSON.stringify({ password: pass, rememberMe, stayLoggedIn, mfaCode: document.getElementById('hockeyMfaLoginCode').value.trim(), trustMfaDevice: document.getElementById('trustMfaDevice').checked })
                 });
                 const data = await res.json().catch(() => ({}));
 
                 if (res.ok && data.success) {
+                    document.getElementById('hockeyMfaLoginCode').value='';
+                    document.getElementById('hockeyMfaLoginField').style.display='none';
                     sessionToken = data.sessionToken || "";
                     setStoredSessionToken(sessionToken, !!data.remember);
+                    adminAuthenticated = true;
                     showDashboard();
                     loadData();
                     loadSettings();
@@ -7476,7 +8354,8 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                     return;
                 }
 
-                errorMsg.textContent = data.error || 'Wrong Password';
+                if(data.mfaRequired){ document.getElementById('hockeyMfaLoginField').style.display='block'; document.getElementById('hockeyMfaLoginCode').focus(); }
+                errorMsg.textContent = data.error || 'Wrong Password or verification code';
                 errorMsg.style.display = 'block';
             } catch (err) {
                 console.error("Login error:", err);
@@ -7512,40 +8391,50 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 
         async function logout() {
             try {
-                if (sessionToken) {
-                    await adminFetch(`${API_URL}/api/admin/logout`, {
-                        method: 'POST',
-                        headers: getAdminHeaders(),
-                        body: JSON.stringify({ sessionToken })
-                    });
+                const response = await adminFetch(`${API_URL}/api/admin/logout`, {
+                    method: 'POST',
+                    headers: getAdminHeaders(),
+                    body: JSON.stringify({ sessionToken })
+                });
+                if (!response.ok) {
+                    throw new Error('Server could not confirm logout.');
                 }
             } catch (err) {
                 console.error('Logout error:', err);
+                alert('Logout could not be confirmed by the server. Please try again.');
+                return;
             }
             clearStoredSessionToken();
             sessionToken = "";
+            adminAuthenticated = false;
             showLogin();
         }
 
         async function logoutAllDevices() {
-            if (!confirm('Log out all other admin sessions? This device will stay active until you log out.')) return;
+            if (!confirm('Log out all administrator devices, including this one?')) return;
+
             try {
                 const res = await adminFetch(`${API_URL}/api/admin/logout-all`, {
                     method: 'POST',
                     headers: getAdminHeaders(),
                     body: JSON.stringify({ sessionToken })
                 });
+
                 const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                    alert(data.error || 'Could not log out other devices.');
+
+                if (!res.ok || !data.success) {
+                    alert(data.error || 'Could not log out all devices.');
                     return;
                 }
-                alert(data.message || 'Other devices logged out.');
-                loadAuditLog();
-                loadSessionInfo();
+
+                clearStoredSessionToken();
+                sessionToken = '';
+                adminAuthenticated = false;
+                showLogin();
+                alert('All administrator devices have been logged out.');
             } catch (err) {
-                console.error(err);
-                alert('Could not log out other devices.');
+                console.error('Global logout error:', err);
+                alert('Could not confirm global logout. Please try again.');
             }
         }
 
@@ -7707,7 +8596,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                     announcementText.value = data.announcementText || '';
                 }
                 if (rosterReleaseAnnouncementText) {
-                    rosterReleaseAnnouncementText.value = data.rosterReleaseAnnouncementText || `Etransfer: okosoff@outlook.com
+                    rosterReleaseAnnouncementText.value = data.rosterReleaseAnnouncementText || `Etransfer: payments@example.com
 {spots}
 {joinMessage}`;
                 }
@@ -7860,6 +8749,425 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                 .filter(Boolean);
         }
 
+
+        // BEGIN UPCOMING GAME PRESETS UI
+        let venuePresetBusy = false;
+        let venuePresetCache = null;
+        let editingPresetDate = null;
+
+        function clearPresetSchedulePreview() {
+            const panel = document.getElementById(
+                'presetSchedulePreview'
+            );
+
+            panel.hidden = true;
+            panel.replaceChildren();
+        }
+
+        function renderPresetSchedulePreview(plan) {
+            const panel = document.getElementById(
+                'presetSchedulePreview'
+            );
+
+            panel.replaceChildren();
+
+            const title = document.createElement('h4');
+            title.textContent = 'Calculated Schedule Preview';
+            panel.appendChild(title);
+
+            const format = value => {
+                if (!value) return 'Not scheduled';
+
+                const date = new Date(value + ':00Z');
+
+                if (!Number.isFinite(date.getTime())) {
+                    return 'Invalid date';
+                }
+
+                return new Intl.DateTimeFormat('en-US', {
+                    timeZone:'UTC',
+                    weekday:'short',
+                    month:'short',
+                    day:'numeric',
+                    year:'numeric',
+                    hour:'numeric',
+                    minute:'2-digit',
+                    hour12:true
+                }).format(date) + ' ET';
+            };
+
+            const rows = [
+                ['Game', plan.gameAt],
+                ['Cancellation deadline', plan.cancellationDeadlineAt],
+                ['Roster release',
+                    plan.rosterReleaseSchedule?.enabled
+                        ? plan.rosterReleaseAt : null],
+                ['Registration lock',
+                    plan.signupLockSchedule?.enabled
+                        ? plan.signupLockStartAt : null],
+                ['Weekly reset',
+                    plan.resetWeekSchedule?.enabled
+                        ? plan.resetWeekAt : null],
+                ['Registration reopens',
+                    plan.signupLockSchedule?.enabled
+                        ? plan.signupLockEndAt : null]
+            ];
+
+            for (const [label,value] of rows) {
+                const line = document.createElement('p');
+                const heading = document.createElement('strong');
+
+                heading.textContent = label + ': ';
+                line.append(heading, document.createTextNode(format(value)));
+
+                panel.appendChild(line);
+            }
+
+            const note = document.createElement('p');
+            note.className = 'preset-help';
+            note.textContent =
+                'Preview only. No settings have been saved. ' +
+                'Preview again after changing any game details.';
+
+            panel.appendChild(note);
+            panel.hidden = false;
+        }
+
+        function cancelVenuePresetEdit(refreshList = true) {
+            editingPresetDate = null;
+
+            document.getElementById(
+                'presetActualGameDate'
+            ).value = '';
+
+            clearPresetSchedulePreview();
+
+            document.getElementById('presetGameDate').disabled = false;
+            clearPresetGameTime();
+            document.getElementById('presetEditingLabel').hidden = true;
+            document.getElementById('presetCancelEditButton').hidden = true;
+            document.getElementById('presetSaveButton').textContent =
+                'Save Game Preset';
+
+            if (refreshList && venuePresetCache) {
+                renderVenuePresets(venuePresetCache);
+            }
+        }
+
+        async function venuePresetRequest(action, payload = {}) {
+            if (venuePresetBusy) return;
+            venuePresetBusy = true;
+
+            const message = document.getElementById(
+                'presetStatusMessage'
+            );
+
+            try {
+                clearPresetSchedulePreview();
+
+                message.textContent = 'Loading...';
+
+                const res = await fetch(
+                    `${API_URL}/api/admin/game-presets`, {
+                    method: 'POST',
+                    headers: getAdminHeaders(),
+                    body: JSON.stringify({
+                        sessionToken,
+                        action,
+                        ...payload
+                    })
+                });
+
+                const data = await res.json().catch(() => ({}));
+
+                if (!res.ok || !data.success) {
+                    throw new Error(
+                        data.error || 'Unable to load game presets'
+                    );
+                }
+
+                if (action === 'preview') {
+                    renderPresetSchedulePreview(data.preview);
+                    message.textContent =
+                        'Schedule validated. No changes saved.';
+                    return;
+                }
+
+                venuePresetCache = data;
+
+                if (action === 'save' ||
+                    (action === 'delete' &&
+                     payload.slotDate === editingPresetDate)) {
+                    cancelVenuePresetEdit(false);
+                }
+
+                renderVenuePresets(data);
+
+                message.textContent =
+                    action === 'save' ? 'Game preset saved successfully.' :
+                    action === 'delete' ? 'Game preset deleted.' :
+                    '';
+
+            } catch (err) {
+                message.textContent = err.message;
+            } finally {
+                venuePresetBusy = false;
+            }
+        }
+
+        function loadVenuePresets() {
+            return venuePresetRequest('list');
+        }
+
+        function saveVenuePreset(action = 'save') {
+            const slotDate = document.getElementById(
+                'presetGameDate'
+            ).value;
+
+            const actualDate = document.getElementById(
+                'presetActualGameDate'
+            ).value || slotDate;
+
+            const gameDateObject =
+                new Date(actualDate + 'T00:00:00Z');
+
+            if (!slotDate ||
+                !Number.isFinite(gameDateObject.getTime())) {
+                document.getElementById(
+                    'presetStatusMessage'
+                ).textContent = 'Select a valid game date.';
+                return;
+            }
+            const timeValue = document.getElementById(
+                'presetGameTime'
+            ).value;
+
+            let selectedTime = '';
+
+            if (timeValue) {
+                if (!venuePresetCache?.regular?.gameTime) return;
+
+                const [hour, minute] = timeValue.split(':').map(Number);
+                const day = [
+                    'Sunday','Monday','Tuesday','Wednesday',
+                    'Thursday','Friday','Saturday'
+                ][gameDateObject.getUTCDay()];
+
+                selectedTime = day + ' ' +
+                    (((hour + 11) % 12) + 1) + ':' +
+                    String(minute).padStart(2, '0') + ' ' +
+                    (hour >= 12 ? 'PM' : 'AM');
+            }
+
+            return venuePresetRequest(action, {
+                gameTime: selectedTime,
+                slotDate,
+                gameDate: actualDate,
+                gameLocation: document.getElementById(
+                    'presetGameArena'
+                ).value
+            });
+        }
+
+        function deleteVenuePreset(slotDate) {
+            if (!confirm('Delete preset for ' + slotDate + '?')) {
+                return;
+            }
+            return venuePresetRequest('delete', { slotDate });
+        }
+
+        function renderVenuePresets(data) {
+            const dateInput = document.getElementById(
+                'presetGameDate'
+            );
+            const arena = document.getElementById(
+                'presetGameArena'
+            );
+            const list = document.getElementById(
+                'presetGameList'
+            );
+
+            document.getElementById(
+                'presetRegularArena'
+            ).textContent = data.regular.gameLocation;
+
+            document.getElementById(
+                'presetRegularTime'
+            ).textContent = data.regular.gameTime;
+
+            const currentSlot = data.currentSlot || data.gameDate;
+
+            if (/^\d{4}-\d{2}-\d{2}$/.test(currentSlot)) {
+                const next = new Date(
+                    currentSlot + 'T00:00:00Z'
+                );
+
+                next.setUTCDate(next.getUTCDate() + 1);
+                dateInput.min = next.toISOString().slice(0, 10);
+
+                if (!dateInput.value ||
+                    dateInput.value < dateInput.min) {
+                    next.setUTCDate(next.getUTCDate() + 6);
+                    dateInput.value = next.toISOString().slice(0, 10);
+                }
+            }
+
+            const previousArena = arena.value;
+
+            const arenas = [...new Set([
+                ...(data.arenaOptions || []),
+                data.regular.gameLocation,
+                ...data.presets.map(p => p.gameLocation)
+            ].filter(Boolean))];
+
+            arena.replaceChildren();
+
+            arenas.forEach(name => {
+                const option = document.createElement('option');
+                option.value = name;
+                option.textContent = name;
+                arena.appendChild(option);
+            });
+
+            if (arenas.includes(previousArena)) {
+                arena.value = previousArena;
+            }
+
+            list.replaceChildren();
+
+            if (!data.presets.length) {
+                list.textContent = 'No game presets scheduled.';
+                return;
+            }
+
+            data.presets.forEach(preset => {
+                const item = document.createElement('div');
+
+                item.style.padding = '10px 0';
+
+                if (editingPresetDate === preset.slotDate) {
+                    item.style.outline = '1px solid #ff9800';
+                    item.style.borderRadius = '6px';
+                    item.style.padding = '10px';
+                }
+                item.style.borderBottom = '1px solid #888';
+
+                const title = document.createElement('strong');
+                title.textContent = preset.gameDate &&
+                    preset.gameDate !== preset.slotDate
+                    ? preset.slotDate + ' → ' + preset.gameDate
+                    : preset.slotDate;
+                item.appendChild(title);
+
+                const description = document.createElement('p');
+
+                description.textContent =
+                    (preset.kind === 'venue' &&
+                     preset.status === 'scheduled'
+                        ? data.regular.gameTime
+                        : preset.gameTime) +
+                    ' — ' + preset.gameLocation +
+                    ' — ' + preset.status;
+
+                item.appendChild(description);
+
+                if (preset.status === 'scheduled') {
+                    const edit = document.createElement('button');
+                    edit.type = 'button';
+                    edit.textContent = 'Edit';
+
+                    edit.addEventListener('click', (event) => {
+                        event.stopPropagation();
+
+                        clearPresetSchedulePreview();
+
+                        editingPresetDate = preset.slotDate;
+                        dateInput.disabled = true;
+
+                        const heading = document.getElementById(
+                            'presetEditingLabel'
+                        );
+
+                        heading.textContent =
+                            'Editing Game Preset — ' + preset.slotDate;
+                        heading.hidden = false;
+
+                        document.getElementById(
+                            'presetSaveButton'
+                        ).textContent = 'Update Game Preset';
+
+                        document.getElementById(
+                            'presetCancelEditButton'
+                        ).hidden = false;
+
+                        document.getElementById(
+                            'presetStatusMessage'
+                        ).textContent =
+                            'Change the date, time or arena, then click Update Game Preset.';
+
+                        renderVenuePresets(data);
+
+                        dateInput.value = preset.slotDate;
+
+                        document.getElementById(
+                            'presetActualGameDate'
+                        ).value =
+                            preset.gameDate !== preset.slotDate
+                                ? preset.gameDate
+                                : '';
+                        arena.value = preset.gameLocation;
+
+                        const timeInput = document.getElementById(
+                            'presetGameTime'
+                        );
+
+                        timeInput.value = '';
+
+                        if (preset.kind === 'game') {
+                            const match = preset.gameTime.match(
+                                /(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$/i
+                            );
+
+                            if (match) {
+                                const hour =
+                                    Number(match[1]) % 12 +
+                                    (match[3].toUpperCase() === 'PM' ? 12 : 0);
+
+                                timeInput.value =
+                                    String(hour).padStart(2, '0') +
+                                    ':' + (match[2] || '00');
+                            }
+                        }
+
+                        heading.scrollIntoView({
+                            behavior: 'smooth',
+                            block: 'center'
+                        });
+
+                        syncPresetClockTrigger();
+
+                        document.getElementById(
+                            'presetGameTimeTrigger'
+                        ).focus({ preventScroll: true });
+                    });
+
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.textContent = 'Delete';
+                    remove.style.marginLeft = '8px';
+
+                    remove.addEventListener('click', () => {
+                        deleteVenuePreset(preset.slotDate);
+                    });
+
+                    item.append(edit, remove);
+                }
+
+                list.appendChild(item);
+            });
+        }
+        // END UPCOMING GAME PRESETS UI
+
         function setArenaOptions(options, selectedArena) {
             const select = document.getElementById('arenaSelect');
             if (!select) return;
@@ -7884,39 +9192,42 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
             const entered = prompt('Add Arena\n\nEnter arena name:');
             const arenaName = String(entered || '').trim();
             if (!arenaName) return;
-            const existing = getArenaOptionsFromSelect();
-            if (existing.some(name => name.toLowerCase() === arenaName.toLowerCase())) {
-                document.getElementById('arenaSelect').value = existing.find(name => name.toLowerCase() === arenaName.toLowerCase());
-                updateGameSetupPreview();
-                alert('Arena already exists. It has been selected.');
-                return;
-            }
-            const updatedOptions = [...existing, arenaName];
-            setArenaOptions(updatedOptions, arenaName);
+
+            const previousSelection =
+                document.getElementById('arenaSelect')?.value || '';
+
             try {
-                const res = await fetch(`${API_URL}/api/admin/update-app-settings`, {
+                const res = await fetch(`${API_URL}/api/admin/arena-options/add`, {
                     method: 'POST',
                     headers: getAdminHeaders(),
                     body: JSON.stringify({
                         sessionToken: sessionToken,
-                        arenaOptions: updatedOptions,
-                        selectedArena: arenaName
+                        arenaName: arenaName
                     })
                 });
+
                 const result = await res.json().catch(() => ({}));
-                if (res.ok) {
-                    document.getElementById('currentArenaDisplay').innerText = arenaName;
-                    const locationInput = document.getElementById('locationInput');
-                    if (locationInput) locationInput.value = arenaName;
-                    alert(`✅ Arena added: ${arenaName}`);
-                    await loadSettings();
-                } else {
-                    alert(result.error || 'Failed to add arena');
-                    await loadAppSettings();
+
+                if (!res.ok) {
+                    throw new Error(result.error || 'Failed to add arena');
                 }
+
+                setArenaOptions(
+                    result.arenaOptions,
+                    previousSelection || result.gameLocation
+                );
+
+                if (result.alreadyExists) {
+                    alert('Arena already exists in the list.');
+                } else {
+                    alert(`✅ Arena added: ${arenaName}\n\nCurrent game location unchanged.`);
+                }
+
+                await loadSettings();
+
             } catch (err) {
                 console.error('Error adding arena:', err);
-                alert('Error adding arena');
+                alert(err.message || 'Error adding arena');
                 await loadAppSettings();
             }
         }
@@ -8009,7 +9320,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                 const newTitle = getPublicTitleFromInput(defaultTitle);
                 const dayTime = `${parts.weekday} ${formatTime12(parts.hour24, parts.minute)}`;
                 const selectedGameDate = parts.dateVal;
-                const cancellationCutoffHours = Number(document.getElementById('cancellationCutoffHoursInput')?.value ?? 3);
+
 
                 const hiddenInput = document.getElementById('titleDayTime');
                 if (hiddenInput) {
@@ -8026,7 +9337,6 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                             selectedDayTime: dayTime,
                             gameDate: selectedGameDate,
                             selectedArena: arena,
-                            cancellationCutoffHours: cancellationCutoffHours,
                             arenaOptions: getArenaOptionsFromSelect(),
                             gameRules: getRulesFromGameSetupInput()
                         })
@@ -8046,7 +9356,7 @@ Title: ${newTitle}
 Arena: ${arena}
 Time: ${formatEtDateTimeLocal(buildDatetimeLocal(parts.dateVal, parts.hour24, parts.minute))}
 Date: ${selectedGameDate}
-Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours === 1 ? '' : 's'} before game time`);
+Cancellation cutoff: Automatically synchronized with scheduled roster release when enabled.`);
                         await loadSettings();
                     } else {
                         alert(result.error || 'Failed to update game setup');
@@ -8072,7 +9382,7 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
                 const newTitle = getPublicTitleFromInput(defaultTitle);
                 const dayTime = `${parts.weekday} ${formatTime12(parts.hour24, parts.minute)}`;
                 const selectedGameDate = parts.dateVal;
-                const cancellationCutoffHours = Number(document.getElementById('cancellationCutoffHoursInput')?.value ?? 3);
+
 
                 const hiddenInput = document.getElementById('titleDayTime');
                 if (hiddenInput) {
@@ -8548,6 +9858,56 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
             return true;
         }
 
+
+        let releaseOverrideGameDate = '';
+        let releaseOverrideGameTime = '';
+        let releaseOverrideBusy = false;
+
+        async function saveReleaseOverride(restoreDefault) {
+            if (releaseOverrideBusy) return;
+
+            releaseOverrideBusy = true;
+
+            try {
+                const response = await fetch(
+                    `${API_URL}/api/admin/roster-release-override`,
+                    {
+                        method:'POST',
+                        headers:getAdminHeaders(),
+                        body:JSON.stringify({
+                            sessionToken,
+                            gameDate:releaseOverrideGameDate,
+                            gameTime:releaseOverrideGameTime,
+                            rosterReleaseAt:
+                                document.getElementById(
+                                    'rosterReleaseAt'
+                                ).value,
+                            restoreDefault
+                        })
+                    }
+                );
+
+                const data = await response.json();
+
+                if (!response.ok || !data.success) {
+                    throw new Error(
+                        data.error || 'Unable to save release time.'
+                    );
+                }
+
+                await loadSettings();
+
+                alert(restoreDefault
+                    ? 'Automatic five-hour default restored.'
+                    : 'Release time and cancellation cutoff saved.');
+
+            } catch (err) {
+                alert(err.message);
+            } finally {
+                releaseOverrideBusy = false;
+            }
+        }
+
         async function loadSettings() {
             // Update schedule display dynamically (based on selected game day)
             try {
@@ -8578,8 +9938,16 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
                 document.getElementById('locationInput').value = data.location;
                 document.getElementById('timeInput').value = data.time;
                 document.getElementById('dateInput').value = data.date || '';
-                const cancellationCutoffInput = document.getElementById('cancellationCutoffHoursInput');
-                if (cancellationCutoffInput) cancellationCutoffInput.value = data.cancellationCutoffHours ?? data.portalDefaults?.cancellationCutoffHours ?? 3;
+                const cancellationDeadlineInput =
+                    document.getElementById(
+                        'cancellationDeadlineDisplay'
+                    );
+
+                if (cancellationDeadlineInput) {
+                    cancellationDeadlineInput.value =
+                        data.cancellationDeadlineNotice?.label
+                        || 'Deadline unavailable';
+                }
                 document.getElementById('currentCodeDisplay').innerText = data.code;
                 
                 const weeklyCodes = data.weeklyDefaultSignupCodes || {};
@@ -8607,8 +9975,50 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
                 if (data.rosterReleaseSchedule) {
                     document.getElementById('rosterReleaseEnabled').checked = !!data.rosterReleaseSchedule.enabled;
                     document.getElementById('rosterReleaseAt').value = data.rosterReleaseAt || '';
+                    
+
+                    releaseOverrideGameDate = data.date;
+                    releaseOverrideGameTime = data.time;
+
                     syncEnhancedControl('rosterReleaseAt');
+
+                    const override = data.rosterReleaseSchedule
+                        .currentGameOverride;
+
+                    const isOverride = override &&
+                        override.gameDate === data.date &&
+                        override.gameTime === data.time;
+
+                    const note = document.getElementById(
+                        'automaticRosterReleaseNote'
+                    );
+
+                    note.textContent = data.rosterReleased
+                        ? 'Roster released. Cancellation deadline is protected.'
+                        : isOverride
+                            ? 'Current-game override active. Cancellation cutoff follows release time.'
+                            : 'Default: five hours before game time. Cancellation cutoff follows release time.';
+
+                    for (const id of [
+                        'saveReleaseOverrideBtn',
+                        'restoreReleaseDefaultBtn'
+                    ]) {
+                        document.getElementById(id).disabled =
+                            !!data.rosterReleased;
+                    }
+
+                    const wrapper = document.querySelector(
+                        '.enhanced-datetime[data-target="rosterReleaseAt"]'
+                    );
+
+                    if (wrapper) {
+                        wrapper.querySelectorAll('input,button')
+                            .forEach(el=>{
+                                el.disabled = !!data.rosterReleased;
+                            });
+                    }
                 }
+
                 if (data.resetWeekSchedule) {
                     document.getElementById('resetWeekEnabled').checked = !!data.resetWeekSchedule.enabled;
                     // Use the persisted reset target, not a computed next-week
@@ -8981,13 +10391,64 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
         }
 
 
+        function getCustomGroupContacts() {
+            const waitlistIds = new Set(
+                (adminWaitlist || []).map(
+                    player => String(player.id)
+                )
+            );
+            const seenPhones = new Set();
+
+            return Object.values(adminPlayersById || {})
+                .map(player => ({
+                    ...player,
+                    phoneDigits: normalizePhoneDigitsClient(player.phone)
+                }))
+                .filter(player => {
+                    if (waitlistIds.has(String(player.id))) return false;
+                    if (player.isGoalie) return false;
+                    if (isLegacyPhanLyPlayerAdmin(player)) return false;
+                    if (isProtectedOrAdminOnlyPlayer(player)) return false;
+                    if (!player.phoneDigits || player.phoneDigits.length !== 10) return false;
+                    if (seenPhones.has(player.phoneDigits)) return false;
+                    seenPhones.add(player.phoneDigits);
+                    return true;
+                });
+        }
+
+        function getValidatedCustomGroupContacts() {
+            const contacts = getCustomGroupContacts();
+
+            if (!contacts.length) {
+                alert('No eligible registered skaters found.');
+                return null;
+            }
+
+            if (contacts.length > 20) {
+                alert(
+                    'Group text exceeds the 20-recipient limit. ' +
+                    'Eligible recipients: ' + contacts.length +
+                    '. No message has been opened.'
+                );
+                return null;
+            }
+
+            return contacts;
+        }
+
         function refreshMassTextPreview() {
-            const preview = document.getElementById('rosterTextExportPreview');
-            if (!preview) return;
-            const data = buildSignupMassTextExport();
-            preview.value = data.total
-                ? `Signup Mass Text Contacts (${data.total})\n\n${data.namePhoneLines}`
-                : 'No eligible signup players found. Protected players and goalies are excluded automatically.';
+            const count = document.getElementById(
+                'massTextRecipientCount'
+            );
+
+            const contacts = getCustomGroupContacts();
+
+            if (count) {
+                count.textContent =
+                    contacts.length + ' / 20 eligible recipients';
+                count.style.color =
+                    contacts.length > 20 ? '#ff7777' : '#ffffff';
+            }
         }
 
         async function copySignupPhonesOnly() {
@@ -9001,81 +10462,44 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
         }
 
         async function copySignupIphoneNumbers() {
-            const data = buildSignupMassTextExport();
-            if (!data.phoneOnly) {
-                alert('No eligible signup phone numbers available. Protected players and goalies are excluded automatically.');
-                return;
-            }
-            await copyTextToClipboard(data.phoneOnly, `Copied ${data.total || 0} numbers. On iPhone, open Messages, start a new message, tap To, then paste.`);
-        }
+            const contacts = getValidatedCustomGroupContacts();
+            if (!contacts) return;
 
-        function getAndroidTextPresets() {
-            const portalLink = window.location.origin;
-            const cutoff = Number(document.getElementById('cancellationCutoffHoursInput')?.value ?? 3);
-            const cutoffText = Number.isInteger(cutoff) ? String(cutoff) : String(cutoff).replace(/\.0+$/, '');
-            const hourWord = cutoff === 1 ? 'hr' : 'hrs';
-            return {
-                gameDayRoster: `You're on game day roster. Emergency cancellation closes ${cutoffText}${hourWord} before game time. Roster updates in real time for last-minute changes. Check again at rink.\n${portalLink}`,
-                gameReminder: `Hi all! If you need to cancel, please do so. Roster can still change while cancellation window is open, and if there's players on waitlist. Thx!\n${portalLink}`,
-                checkRoster: `Hi all! Cancel window is now closed. Roster is locked in. Let's GO!\n${portalLink}`
-            };
-        }
+            const numbers = contacts.map(
+                player => player.phoneDigits
+            ).join(',');
 
-        function loadAndroidTextPreset() {
-            const presetSelect = document.getElementById('androidTextPreset');
-            const messageBox = document.getElementById('androidTextMessage');
-            if (!messageBox) return;
-            const presetKey = presetSelect?.value || 'gameDayRoster';
-            messageBox.value = getAndroidTextPresets()[presetKey] || getAndroidTextPresets().gameDayRoster;
-        }
-
-        function showAndroidTextComposer() {
-            const composer = document.getElementById('androidTextComposer');
-            if (!composer) return;
-            composer.style.display = 'block';
-            loadAndroidTextPreset();
-            setTimeout(() => document.getElementById('androidTextMessage')?.focus(), 0);
-        }
-
-        function hideAndroidTextComposer() {
-            const composer = document.getElementById('androidTextComposer');
-            if (composer) composer.style.display = 'none';
+            await copyTextToClipboard(
+                numbers,
+                'Copied ' + contacts.length +
+                ' numbers. Open Messages and paste into To.'
+            );
         }
 
         async function openSignupSmsDraft() {
-            // Android mass text: registered players + goalies only.
-            // Excludes waitlist and Phan Ly. Protected players are included.
-            const waitlistIds = new Set((adminWaitlist || []).map(player => String(player.id)));
-            const seenPhones = new Set();
-            const registeredContacts = Object.values(adminPlayersById || {})
-                .map(player => ({
-                    ...player,
-                    phoneDigits: normalizePhoneDigitsClient(player.phone)
-                }))
-                .filter(player => {
-                    if (waitlistIds.has(String(player.id))) return false;
-                    if (isLegacyPhanLyPlayerAdmin(player)) return false;
-                    if (!player.phoneDigits || player.phoneDigits.length !== 10) return false;
-                    if (seenPhones.has(player.phoneDigits)) return false;
-                    seenPhones.add(player.phoneDigits);
-                    return true;
-                });
+            const contacts = getValidatedCustomGroupContacts();
+            if (!contacts) return;
 
-            const registeredPhonesOnly = registeredContacts.map(player => player.phoneDigits).join(',');
-            if (!registeredPhonesOnly) {
-                alert('No registered player or goalie phone numbers are available.');
-                return;
-            }
+            const messageBox = document.getElementById(
+                'androidTextMessage'
+            );
 
-            const messageBox = document.getElementById('androidTextMessage');
-            const smsBody = String(messageBox?.value || '').trim();
+            const smsBody = String(
+                messageBox?.value || ''
+            ).trim();
+
             if (!smsBody) {
-                alert('Enter a message before opening the group text.');
+                alert('Enter a custom group message first.');
                 messageBox?.focus();
                 return;
             }
 
-            window.location.href = `sms:${registeredPhonesOnly}?body=${encodeURIComponent(smsBody)}`;
+            const phones = contacts.map(
+                player => player.phoneDigits
+            ).join(',');
+
+            window.location.href =
+                `sms:${phones}?body=${encodeURIComponent(smsBody)}`;
         }
 
         function isPlayerUnpaidForReminder(player) {
@@ -9149,6 +10573,7 @@ Cancellation cutoff: ${cancellationCutoffHours} hour${cancellationCutoffHours ==
             } catch (err) {
                 const preview = document.getElementById('rosterTextExportPreview');
                 if (preview) {
+                    preview.style.display = 'block';
                     preview.value = value;
                     preview.focus();
                     preview.select();
@@ -9222,8 +10647,7 @@ ${portalLink}
         }
 
         async function downloadRosterContactsCsv() {
-            const url = `${API_URL}/api/admin/roster-contacts.csv?sessionToken=${encodeURIComponent(sessionToken)}`;
-            window.open(url, '_blank');
+            await adminDownloadSecure(`${API_URL}/api/admin/roster-contacts.csv`, 'roster-contacts.csv');
         }
 
         function formatRebalancePlayerOption(player) {
@@ -10720,7 +12144,7 @@ function todayDateInputValue(){
             if (show) {
                 const suggested = getLatePlayerSuggestedTeam();
                 if (hint) hint.textContent = `Suggested team: Team ${suggested.team} — ${suggested.reason}`;
-                if (teamSelect && !teamSelect.value) teamSelect.value = suggested.team;
+                // Empty selection delegates assignment to the server.
             } else if (!show && teamSelect) {
                 teamSelect.value = '';
                 if (hint) hint.textContent = 'Suggested team: —';
@@ -10743,7 +12167,7 @@ function todayDateInputValue(){
                 return;
             }
 
-            if (currentRosterReleased && !toWaitlist && assignTeam !== 'White' && assignTeam !== 'Dark') {
+            if (false && currentRosterReleased && !toWaitlist && assignTeam !== 'White' && assignTeam !== 'Dark') {
                 alert('Roster is already released. Choose Team White or Team Dark for this late player.');
                 return;
             }
@@ -10795,17 +12219,17 @@ function todayDateInputValue(){
         }
 
         function exportToExcel() {
-            window.open(`${API_URL}/api/admin/export-payments?sessionToken=${sessionToken}`, '_blank');
+            adminDownloadSecure(`${API_URL}/api/admin/export-payments`, 'hockey-payments.csv');
         }
 
         async function loadPaymentReportSnapshots() {
             const select = document.getElementById('paymentReportSnapshotSelect');
             const status = document.getElementById('paymentReportSnapshotStatus');
-            if (!select || !status || !sessionToken) return;
+            if (!select || !status || !adminAuthenticated) return;
 
             try {
                 status.innerText = 'Loading saved reports...';
-                const res = await fetch(`${API_URL}/api/admin/payment-reports?sessionToken=${sessionToken}`);
+                const res = await adminFetch(`${API_URL}/api/admin/payment-reports`);
                 const data = await res.json();
 
                 if (!res.ok) {
@@ -10838,7 +12262,7 @@ function todayDateInputValue(){
         }
 
         function downloadLatestSavedPaymentReport() {
-            window.open(`${API_URL}/api/admin/payment-reports/latest?sessionToken=${sessionToken}`, '_blank');
+            adminDownloadSecure(`${API_URL}/api/admin/payment-reports/latest`, 'latest-payment-report.csv');
         }
 
         function selectAllPaymentReports() {
@@ -10869,14 +12293,14 @@ function todayDateInputValue(){
             }
 
             selectedValues.forEach(reportId => {
-                window.open(`${API_URL}/api/admin/payment-reports/${reportId}/download?sessionToken=${sessionToken}`, '_blank');
+                adminDownloadSecure(`${API_URL}/api/admin/payment-reports/${encodeURIComponent(reportId)}/download`, `payment-report-${reportId}.csv`);
             });
         }
 
         async function deleteSelectedPaymentReports() {
             const select = document.getElementById('paymentReportSnapshotSelect');
             const status = document.getElementById('paymentReportSnapshotStatus');
-            if (!select || !status || !sessionToken) return;
+            if (!select || !status || !adminAuthenticated) return;
 
             const selectedOptions = Array.from(select.selectedOptions).filter(option => option.value);
             const selectedValues = selectedOptions.map(option => option.value);
@@ -11150,7 +12574,7 @@ Continue?`;
 
 
         async function downloadBackup() {
-            if (!sessionToken) {
+            if (!adminAuthenticated) {
                 alert('Please log in again.');
                 return;
             }
@@ -11301,10 +12725,10 @@ Continue?`;
 
         initializeEnhancedDateTimeControls();
         checkSession();
-        setTimeout(() => { if (sessionToken) loadSnapshotCatalog(); }, 1200);
+        setTimeout(() => { if (adminAuthenticated) loadSnapshotCatalog(); }, 1200);
         let systemStatusPollInFlight = false;
         async function pollSystemStatusWhenVisible() {
-            if (!sessionToken || document.hidden || systemStatusPollInFlight) return;
+            if (!adminAuthenticated || document.hidden || systemStatusPollInFlight) return;
             systemStatusPollInFlight = true;
             try { await loadSystemStatus(); } finally { systemStatusPollInFlight = false; }
         }
@@ -12218,6 +13642,21 @@ document.addEventListener('keydown', function(e){
     }
 
     function initMobileCollapsibles() {
+        // Security section: use the existing Admin accordion.
+        makeCollapsible(document.getElementById('rolePasswordSecurityPanel'), {
+            collapsedByDefault: true,
+            summary: 'Security settings hidden. Tap to expand.',
+            storageKey: 'adminCollapse:security-role-passwords'
+        });
+
+        const securityTitle = document.querySelector(
+            '#rolePasswordSecurityPanel .mobile-collapse-title'
+        );
+        if (securityTitle) {
+            securityTitle.style.color = '#ff9b47';
+            securityTitle.style.fontWeight = '700';
+        }
+
         makeCollapsible(document.querySelector('.admin-header-box'), {
             collapsedByDefault: true,
             summary: 'Admin dashboard hidden. Tap to expand.',
@@ -12618,7 +14057,7 @@ white-space:pre-wrap !important;
     }
 })();
 </script>
-<div class="copyright-footer">© 2026 Phan Anthony Ly. All Rights Reserved.</div>
+<div class="copyright-footer">© 2026 <a href="https://pcmedic8.ddnsgeek.com" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:none;">Phan Anthony Ly</a>. All Rights Reserved.</div>
 <style id="adminCollapsibleTablesStyle">
 /* Collapsible admin tables - mobile friendly */
 .admin-collapsible-section > .admin-collapsible-title,
@@ -13630,60 +15069,319 @@ white-space:pre-wrap !important;
 
 
 
-<script id="hp-intelligent-device-backup-v3">
-(function () {
-    'use strict';
+<script id="hp-backup-on-admin-open-v2">
+(() => {
+  const panel = document.getElementById('adminPanel');
+  if (!panel) return;
+  let asked = false, modal = null, currentVersion = null;
+  const storageKey = 'hp-backup-acknowledged-version-v2';
+  const close = () => {
+    if (modal) modal.remove();
+    modal = null;
+  };
+  const acknowledge = () => {
+    if (currentVersion) {
+      try { localStorage.setItem(storageKey, currentVersion); } catch (_) {}
+    }
+    close();
+  };
+  window.markPortalBackupDownloaded = acknowledge;
+
+  async function check() {
+    if (panel.style.display !== 'block') {
+      asked = false;
+      close();
+      return;
+    }
+    if (asked || document.hidden ||
+        panel.style.display !== 'block' ||
+        typeof adminAuthenticated === 'undefined' || !adminAuthenticated) return;
+
+    asked = true;
+    try {
+      const response = await adminFetch(
+        `${API_URL}/api/admin/backup-change-status`, {
+          method: 'POST',
+          body: JSON.stringify({ sessionToken })
+        }
+      );
+      if (!response.ok) return;
+      const data = await response.json();
+      if (typeof data.version !== 'string' ||
+          !/^[a-f0-9]{64}$/i.test(data.version)) return;
+
+      currentVersion = data.version;
+      let acknowledged = null;
+      try { acknowledged = localStorage.getItem(storageKey); } catch (_) {}
+
+      if (acknowledged === currentVersion ||
+          document.hidden ||
+          panel.style.display !== 'block') return;
+    } catch (err) {
+      console.warn('Backup reminder status check failed:', err);
+      return;
+    }
+    modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.style.cssText = 'position:fixed;inset:0;z-index:2147483640;background:#000b;display:flex;align-items:center;justify-content:center;padding:18px';
+
+    const box = document.createElement('div');
+    box.style.cssText = 'background:#18283c;color:white;padding:24px;border-radius:14px;max-width:420px;width:100%;font:16px Arial,sans-serif';
+
+    const heading = document.createElement('h2');
+    heading.textContent = 'Hockey Portal Backup';
+    const msg = document.createElement('p');
+    msg.textContent = 'Download a current backup to this PC or phone? Your scheduled Pi backups remain active.';
+
+    const buttons = document.createElement('div');
+    buttons.style.cssText = 'display:flex;gap:12px;margin-top:20px';
+
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.textContent = 'Download Backup';
+    save.style.cssText = 'background:#258b47;color:white;border:0;padding:12px;border-radius:8px;flex:1;cursor:pointer';
+
+    const skip = document.createElement('button');
+    skip.type = 'button';
+    skip.textContent = 'Not Now';
+    skip.style.cssText = 'background:#596679;color:white;border:0;padding:12px;border-radius:8px;cursor:pointer';
+
+    skip.onclick = acknowledge;
+    save.onclick = async () => {
+      save.disabled = true;
+      try { await downloadBackup(); }
+      finally { save.disabled = false; }
+    };
+
+    buttons.append(save, skip);
+    box.append(heading, msg, buttons);
+    modal.append(box);
+    document.body.append(modal);
+  }
+
+  new MutationObserver(check).observe(panel, {
+    attributes: true, attributeFilter: ['style']
+  });
+  document.addEventListener('visibilitychange', check);
+  check();
+})();
+</script>
+<script id="hp-admin-mfa-ui-v1">
+// ADMIN-MFA-V1. Handles enrollment and trusted-device second-factor login.
+function adminMfaEl(id) {return document.getElementById(id);}
+function adminMfaFeedback(message) {const el=adminMfaEl('hockeyMfaFeedback'); if(el) el.textContent=message;}
+async function adminMfaRequest(endpoint,values) {
+  const response=await adminFetch(`${API_URL}/api/admin/mfa/${endpoint}`, {
+    method:'POST', body:JSON.stringify(values), credentials:'same-origin'
+  });
+  const data=await response.json().catch(()=>({}));
+  if(!response.ok) throw new Error(data.error||'MFA operation failed');
+  return data;
+}
+async function refreshAdminMfaStatus() {
+  if(!adminAuthenticated) return;
+  try {
+    const response=await adminFetch(`${API_URL}/api/admin/mfa/status`);
+    if(!response.ok) return;
+    const data=await response.json();
+    const status=adminMfaEl('hockeyMfaStatus');
+    if(status) status.textContent=data.enabled
+      ? `Enabled — ${data.trustedDevices} trusted device(s); ${data.recoveryCodesRemaining} unused recovery code(s).`
+      : 'Not enabled. Your Admin password currently works without MFA.';
+    if(adminMfaEl('hockeyMfaSetupActions')) adminMfaEl('hockeyMfaSetupActions').style.display=data.enabled?'none':'block';
+    if(adminMfaEl('hockeyMfaEnabledActions')) adminMfaEl('hockeyMfaEnabledActions').style.display=data.enabled?'block':'none';
+  } catch(e) {adminMfaFeedback('Could not read MFA status.');}
+}
+async function adminMfaStart() {
+  adminMfaFeedback('');
+  const pass=adminMfaEl('hockeyMfaCurrentPassword').value;
+  if(!pass) {adminMfaFeedback('Enter the current Admin password first.');return;}
+  try {
+    const data=await adminMfaRequest('setup',{password:pass});
+    adminMfaEl('hockeyMfaSecret').textContent=data.secret;
+    adminMfaEl('hockeyMfaEnroll').style.display='block';
+    adminMfaFeedback('Add the time-based setup key to your authenticator, then verify the code.');
+  } catch(e) {adminMfaFeedback(e.message);}
+}
+async function adminMfaConfirm() {
+  const code=adminMfaEl('hockeyMfaEnrollCode').value.trim();
+  try {
+    const data=await adminMfaRequest('confirm',{code});
+    adminMfaEl('hockeyMfaSecret').textContent='';
+    adminMfaEl('hockeyMfaEnroll').style.display='none';
+    adminMfaEl('hockeyMfaRecoveryCodes').textContent=data.recoveryCodes.join('\n');
+    adminMfaEl('hockeyMfaRecovery').style.display='block';
+    adminMfaFeedback('MFA enabled. Save recovery codes before logging out. Previous Admin sessions are invalidated.');
+  } catch(e) {adminMfaFeedback(e.message);}
+}
+function adminMfaSavedCodes() {
+  if (!confirm('Have you securely saved your MFA recovery codes? They will not be displayed again.')) return;
+
+  adminMfaEl('hockeyMfaRecoveryCodes').textContent='';
+  adminMfaEl('hockeyMfaRecovery').style.display='none';
+  adminMfaEl('hockeyMfaCurrentPassword').value='';
+
+  clearStoredSessionToken();
+  sessionToken = '';
+  adminAuthenticated = false;
+  showLogin();
+
+  alert('MFA enabled. Sign in again using your administrator password and authenticator code.');
+}
+async function adminMfaRevoke() {
+  if(!confirm('Revoke all trusted devices and log out every administrator session?')) return;
+  try {
+    await adminMfaRequest('revoke-devices',{
+      password:adminMfaEl('hockeyMfaCurrentPassword').value,
+      code:adminMfaEl('hockeyMfaActionCode').value.trim()
+    });
+    clearStoredSessionToken();
+    sessionToken = '';
+    adminAuthenticated = false;
+    adminMfaEl('hockeyMfaActionCode').value='';
+    showLogin();
+    alert('All trusted devices and administrator sessions have been revoked. Sign in again with your password and MFA code.');
+  } catch(e) {adminMfaFeedback(e.message);}
+}
+async function adminMfaDisable() {
+  if(!confirm('Disable MFA for this Admin Panel? Password-only login will be allowed.')) return;
+  try {
+    await adminMfaRequest('disable',{
+      password:adminMfaEl('hockeyMfaCurrentPassword').value,
+      code:adminMfaEl('hockeyMfaActionCode').value.trim()
+    });
+    clearStoredSessionToken();
+    sessionToken = '';
+    adminAuthenticated = false;
+    adminMfaEl('hockeyMfaActionCode').value='';
+    showLogin();
+    alert('MFA disabled. All administrator sessions have been revoked. Please log in again.');
+  } catch(e) {adminMfaFeedback(e.message);}
+}
+</script>
+<script id="hp-admin-password-rotation-v1">
+async function hockeyChangeAdminPassword() {
+  const $ = id => document.getElementById(id);
+  const current = $('hpAdminCurrentPassword');
+  const next = $('hpAdminNextPassword');
+  const confirm = $('hpAdminConfirmPassword');
+  const code = $('hpAdminChangeOtp');
+  const result = $('hpAdminPasswordChangeStatus');
+  const button = $('hpAdminChangePasswordBtn');
+  result.textContent = '';
+  if(!adminAuthenticated) { result.textContent='Please log in first.'; return; }
+  if(next.value.length < 12 || next.value.length > 128 || next.value.trim() !== next.value) {
+    result.textContent='Use 12–128 characters with no leading or trailing spaces.'; return;
+  }
+  if(next.value !== confirm.value) { result.textContent='New passwords do not match.'; return; }
+  if(!current.value || !code.value.trim()) {
+    result.textContent='Current Admin password and a fresh authenticator code are required.'; return;
+  }
+  if(!window.confirm('Change Admin password, sign out all Admin devices and revoke 30-day MFA trust?')) return;
+  button.disabled=true;
+  try {
+    const response=await adminFetch(`${API_URL}/api/admin/security/change-admin-password`,{
+      method:'POST',credentials:'same-origin',
+      body:JSON.stringify({
+        currentPassword:current.value,
+        newPassword:next.value,
+        confirmPassword:confirm.value,
+        mfaCode:code.value.trim()
+      })
+    });
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok || !data.success) throw new Error(data.error||'Admin password change failed.');
+    current.value=''; next.value=''; confirm.value=''; code.value='';
+    if(typeof clearStoredSessionToken==='function') clearStoredSessionToken();
+    sessionToken='';
+    adminAuthenticated=false;
+    showLogin();
+    document.getElementById('adminPass').value='';
+    window.alert('Admin password changed. All Admin sessions and MFA-trusted browsers have been revoked. Log in again with your new password and a fresh authenticator code.');
+  } catch(error) {
+    result.textContent=error.message||'Admin password change failed.';
+  } finally {
+    button.disabled=false;
+  }
+}
+</script>
+<script id="hp-ip-lock-toggle-ui-v1">
+// No polling: refresh on authenticated dashboard display and after changes.
+let hockeyIpLockCurrentValue = null;
+let hockeyIpLockMfaEnabled = false;
+async function refreshHockeyIpLockStatus() {
+  const status = document.getElementById('hpIpLockState');
+  const toggle = document.getElementById('hpIpLockEnabled');
+  const save = document.getElementById('hpIpLockSave');
+  if (!status || !adminAuthenticated) return;
+  try {
+    const response = await adminFetch(`${API_URL}/api/admin/security/ip-lock`);
+    if (!response.ok) throw new Error('Unable to load IP lockout setting.');
+    const data = await response.json();
+    hockeyIpLockCurrentValue = data.enabled === true;
+    hockeyIpLockMfaEnabled = data.mfaEnabled === true;
+    toggle.checked = hockeyIpLockCurrentValue;
+    toggle.disabled = false;
+    save.disabled = false;
+    status.textContent = hockeyIpLockCurrentValue ? 'ON — 2 failed attempts trigger a 15-minute lockout.' : 'OFF — IP lockout disabled for this portal.';
+  } catch (error) {
+    toggle.disabled = true;
+    save.disabled = true;
+    status.textContent = error.message || 'Unable to read lockout status.';
+  }
+}
+async function hockeySaveIpLock() {
+  const toggle = document.getElementById('hpIpLockEnabled');
+  const password = document.getElementById('hpIpLockPassword');
+  const mfa = document.getElementById('hpIpLockMfaCode');
+  const save = document.getElementById('hpIpLockSave');
+  const feedback = document.getElementById('hpIpLockFeedback');
+  feedback.textContent='';
+  if (!adminAuthenticated) { feedback.textContent='Admin login required.'; return; }
+  if (!password.value || (hockeyIpLockMfaEnabled && !mfa.value.trim())) {
+    feedback.textContent='Enter your current Admin password' + (hockeyIpLockMfaEnabled ? ' and a fresh MFA code.' : '.');
+    return;
+  }
+  if (toggle.checked === hockeyIpLockCurrentValue) {
+    feedback.textContent='No change to save.'; return;
+  }
+  const enabling=toggle.checked;
+  if (!window.confirm(enabling ? 'Enable IP login lockout for this portal?' : 'Temporarily disable IP lockout on this portal? Password and MFA checks will remain active.')) return;
+  save.disabled=true;
+  toggle.disabled=true;
+  try {
+    const response = await adminFetch(`${API_URL}/api/admin/security/ip-lock`, {
+      method:'POST',credentials:'same-origin',body:JSON.stringify({
+        enabled: enabling,currentPassword: password.value,mfaCode:mfa.value.trim()
+      })
+    });
+    const data = await response.json().catch(()=>({}));
+    if (!response.ok || !data.success) throw new Error(data.error || 'Failed to change IP lockout setting.');
+    password.value=''; mfa.value='';
+    feedback.textContent = enabling ? 'IP lockout enabled.' : 'IP lockout disabled for this portal.';
+  } catch (error) {
+    feedback.textContent = error.message || 'Could not change IP lockout setting.';
+  } finally {
+    await refreshHockeyIpLockStatus();
+  }
+}
+(() => {
+  function init() {
     const panel = document.getElementById('adminPanel');
     if (!panel) return;
-    const storageKey = 'hp-device-backup-version-v3:' + location.origin;
-    let checkedThisOpen = false;
-    let latestVersion = null;
-    let dialog = null;
-    function isOpen() { return panel.style.display === 'block' && !document.hidden && !!sessionToken; }
-    function close() { if (dialog) { dialog.remove(); dialog = null; } }
-    window.markPortalBackupDownloaded = function () {
-        if (latestVersion) { try { localStorage.setItem(storageKey, latestVersion); } catch (_) {} }
-        close();
+    let lastVisible = false;
+    const check = () => {
+      const visible = panel.style.display === 'block' && !!adminAuthenticated;
+      if (visible && !lastVisible) refreshHockeyIpLockStatus();
+      lastVisible=visible;
     };
-    async function check() {
-        if (!isOpen()) { checkedThisOpen = false; close(); return; }
-        if (checkedThisOpen) return;
-        checkedThisOpen = true;
-        try {
-            const response = await adminFetch(`${API_URL}/api/admin/backup-change-status`, {
-                method: 'POST', body: JSON.stringify({ sessionToken }), cache: 'no-store'
-            });
-            if (!response.ok) return;
-            const data = await response.json();
-            if (!/^[a-f0-9]{64}$/i.test(data.version || '')) return;
-            latestVersion = data.version;
-            let saved = null;
-            try { saved = localStorage.getItem(storageKey); } catch (_) {}
-            if (saved === latestVersion || !isOpen()) return;
-            dialog = document.createElement('div');
-            dialog.setAttribute('role', 'dialog');
-            dialog.setAttribute('aria-modal', 'true');
-            dialog.style.cssText = 'position:fixed;inset:0;z-index:2147483640;background:#000b;display:flex;align-items:center;justify-content:center;padding:18px';
-            const box = document.createElement('div');
-            box.style.cssText = 'background:#18283c;color:white;padding:24px;border-radius:14px;max-width:420px;width:100%;font:16px Arial,sans-serif';
-            const heading = document.createElement('h2'); heading.textContent = 'Hockey Portal Backup';
-            const message = document.createElement('p'); message.textContent = 'Portal information has changed since your last device backup. Download an updated backup now?';
-            const buttons = document.createElement('div'); buttons.style.cssText = 'display:flex;gap:12px;margin-top:20px';
-            const save = document.createElement('button'); save.type = 'button'; save.textContent = 'Download Backup';
-            save.style.cssText = 'background:#258b47;color:white;border:0;padding:12px;border-radius:8px;flex:1;cursor:pointer';
-            const skip = document.createElement('button'); skip.type = 'button'; skip.textContent = 'Not Now';
-            skip.style.cssText = 'background:#596679;color:white;border:0;padding:12px;border-radius:8px;cursor:pointer';
-            // Not Now suppresses this version on this device; future changes prompt again.
-            skip.onclick = window.markPortalBackupDownloaded;
-            save.onclick = async function () { save.disabled = true; try { await downloadBackup(); } finally { save.disabled = false; } };
-            buttons.append(save, skip); box.append(heading, message, buttons); dialog.append(box); document.body.append(dialog);
-        } catch (err) { console.warn('Backup reminder check failed:', err); }
-    }
-    new MutationObserver(check).observe(panel, { attributes: true, attributeFilter: ['style'] });
+    new MutationObserver(check).observe(panel, {attributes:true,attributeFilter:['style']});
     document.addEventListener('visibilitychange', check);
-    // Login and display transitions may occur after page load.
-    document.addEventListener('click', function () { setTimeout(check, 0); });
     check();
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', init, {once:true});
+  else init();
 })();
 </script>
 </body>
