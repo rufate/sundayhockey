@@ -585,6 +585,15 @@
             color: #888888;
         }
 
+
+        .public-team-average {
+            font-size: 0.9rem;
+            font-weight: 700;
+            color: #ff9900;
+            margin-top: 5px;
+            text-align: center;
+        }
+
         .team-rating {
             font-size: 0.9rem;
             color: #888;
@@ -2620,7 +2629,46 @@
     animation: none;
   }
 }
+
+    /* Hide only the roster cancellation paragraph */
+    #rosterCancellationNotice {
+        display: none !important;
+    }
 </style>
+
+<style id="uniform-player-spots-layout">
+    #gameInfoCard .spots-container-inline {
+        display: block;
+        width: 100%;
+        margin: 14px 0 0;
+        box-sizing: border-box;
+    }
+
+    #gameInfoCard #playerSpotCounter {
+        width: 100%;
+        min-width: 0;
+        max-width: none;
+        box-sizing: border-box;
+        border: 1px solid rgba(255,107,0,0.6);
+        border-radius: 14px;
+        padding: 14px 14px 12px;
+        background: rgba(255,255,255,0.04);
+        text-align: center;
+    }
+
+    @media (max-width: 600px) {
+        #gameInfoCard .spots-container-inline {
+            margin-top: 12px;
+        }
+
+        #gameInfoCard #playerSpotCounter {
+            min-width: 0;
+            border-radius: 12px;
+            padding: 10px 10px 8px;
+        }
+    }
+</style>
+
 </head>
 <body>
 
@@ -2646,6 +2694,13 @@
             <div class="game-location" id="gameLocation" style="display:none;">Loading...</div>
             <div class="game-time" id="gameTime" style="display:none;">Loading...</div>
         
+            <div class="spots-container spots-container-inline">
+                <div class="spot-counter" id="playerSpotCounter">
+                    <div class="spot-number" id="spotsLeft">--</div>
+                    <div class="spot-text" id="spotsText">Player Spots Available</div>
+                </div>
+            </div>
+
             <div class="hero-join-wrap">
                 <button type="button" class="hero-join-btn" id="heroJoinBtn">🏒 Join Game</button>
             </div>
@@ -2654,14 +2709,6 @@
                 <a href="/rules" class="rules-review-link" target="_self">
                     ⚠️ REVIEW GAME RULES & CANCELLATION POLICY
                 </a>
-            </div>
-
-            <div class="game-meta-divider"></div>
-            <div class="spots-container spots-container-inline">
-                <div class="spot-counter" id="playerSpotCounter">
-                    <div class="spot-number" id="spotsLeft">--</div>
-                    <div class="spot-text" id="spotsText">Player Spots Available</div>
-                </div>
             </div>
 
             <div id="venueWaitlistHome"></div>
@@ -2688,6 +2735,7 @@
                     <div class="team-header">
                         <div class="team-name">Team White</div>
                         <div class="team-rating"><span id="whiteCount">0</span> players</div>
+                        <div class="public-team-average">Team Average: <span id="whitePublicAverage">--</span></div>
                     </div>
                     <ul class="player-list" id="whiteTeamList"></ul>
                 </div>
@@ -2695,6 +2743,7 @@
                     <div class="team-header">
                         <div class="team-name">Team Dark</div>
                         <div class="team-rating"><span id="darkCount">0</span> players</div>
+                        <div class="public-team-average">Team Average: <span id="darkPublicAverage">--</span></div>
                     </div>
                     <ul class="player-list" id="darkTeamList"></ul>
                 </div>
@@ -3025,7 +3074,6 @@
         <div class="modal-content">
             <h3>⚠️ Cancel Registration</h3>
             <p>Enter the phone number you used to register to confirm cancellation.</p>
-            <p id="cancelPolicyModalText" style="color:#ffb3b3; font-weight:bold; margin-top:-6px;">Cancel anytime before the cancellation cutoff. No-show owes.</p>
             <input type="tel" id="cancelPhoneInput" placeholder="Phone Number" inputmode="numeric" autocomplete="tel" maxlength="14" style="margin-bottom: 15px;">
             <div class="cancel-error" id="cancelError"></div>
             <div class="cancel-success" id="cancelSuccess"></div>
@@ -3795,6 +3843,23 @@ function updateCalculatedRating() {
                     return false;
                 }
 
+                // Display the existing server-calculated team averages.
+                const formatPublicAverage = (value) => {
+                    if (value == null || String(value).trim() === '') {
+                        return '--';
+                    }
+                    const rating = Number(value);
+                    return Number.isFinite(rating)
+                        ? rating.toFixed(1)
+                        : '--';
+                };
+
+                document.getElementById('whitePublicAverage').textContent =
+                    formatPublicAverage(data.whiteRating);
+
+                document.getElementById('darkPublicAverage').textContent =
+                    formatPublicAverage(data.darkRating);
+
                 document.getElementById('rosterGameInfo').innerHTML = formatRosterHeaderHtml(
                     data.date || currentGameDateValue,
                     data.formattedDate || currentDate,
@@ -3882,7 +3947,8 @@ function updateCalculatedRating() {
             const generalEnabled = !!data.announcementEnabled;
             const generalText = String(data.announcementText || '').trim();
             const rosterText = String(data.rosterReleaseAnnouncementText || '').trim();
-            const defaultRosterText = "Etransfer: payments@example.com\n{spots}\n{joinMessage}";
+            const configuredPaymentEmail = String(data.paymentEmail || '').trim();
+            const defaultRosterText = `Etransfer: {paymentEmail}\n{spots}\n{joinMessage}`;
             const images = Array.isArray(data.announcementImages) ? data.announcementImages : [];
             const image = (generalEnabled && images.length) ? String(images[0] || '').trim() : '';
             const hasGeneralAnnouncement = generalEnabled && (!!generalText || !!image);
@@ -3944,7 +4010,7 @@ function updateCalculatedRating() {
             // - Show the join instruction conditionally based on available spots.
             const joinMessage = hasSpots
                 ? "'Join Game', recheck roster, see you at the rink."
-                : "'Join Waitlist', 1st on waitlist is guaranteed a spot if a player(s) cancels. Regular player(s) takes precedence over non-Regular player(s).";
+                : isRosterAnnouncement ? '' : "'Join Waitlist', 1st on waitlist is guaranteed a spot if a player(s) cancels. Regular player(s) takes precedence over non-Regular player(s).";
 
             const hadJoinMessagePlaceholder = rosterDisplayText.includes('{joinMessage}');
             rosterDisplayText = rosterDisplayText.split('{joinMessage}').join(joinMessage);
@@ -3958,6 +4024,25 @@ function updateCalculatedRating() {
                         .trim();
                 } else {
                     rosterDisplayText = `${rosterDisplayText}\n${joinMessage}`.trim();
+                }
+            }
+
+            // Final roster announcement presentation.
+            if (isRosterAnnouncement) {
+                rosterDisplayText = rosterDisplayText.replace(
+                    /^Etransfer:[^\r\n]*/gim,
+                    () => `Must etransfer (cash will be collected) before game: ${configuredPaymentEmail || 'Email to be announced'}`
+                );
+                rosterDisplayText = rosterDisplayText
+                    .split('{paymentEmail}')
+                    .join(configuredPaymentEmail || 'Email to be announced');
+
+                if (!hasSpots) {
+                    rosterDisplayText = rosterDisplayText
+                        .split('{spots}').join('')
+                        .split('\n')
+                        .filter(line => line.trim().length > 0)
+                        .join('\n');
                 }
             }
 
@@ -4323,9 +4408,7 @@ function updateCalculatedRating() {
                 const policyText = data.noShowPolicy || data.cancellationDeadlineLine || '';
                 if (policyText) {
                     const policyBanner = document.getElementById('noShowPolicyBanner');
-                    const policyModal = document.getElementById('cancelPolicyModalText');
                     if (policyBanner) policyBanner.textContent = policyText;
-                    if (policyModal) policyModal.textContent = policyText;
                 }
 
                 const paymentEmailDisplay = document.getElementById('paymentEmailDisplay');

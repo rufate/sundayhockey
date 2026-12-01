@@ -3,10 +3,8 @@ FROM node:22-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 
-ARG APP_UID=20002
-
-RUN addgroup -S -g ${APP_UID} hockey && \
-    adduser -S -D -H -u ${APP_UID} -G hockey hockey
+RUN addgroup -S -g 20001 hockey && \
+    adduser -S -D -H -u 20001 -G hockey hockey
 
 COPY package*.json ./
 
@@ -15,8 +13,16 @@ RUN npm ci --omit=dev --no-audit --no-fund && \
 
 COPY --chown=hockey:hockey . .
 
-EXPOSE 3000
+RUN mkdir -p /app/state && \
+    chown hockey:hockey /app /app/state
+
+ENV ADMIN_SESSION_FILE=/app/state/admin-sessions.json
+ENV PORTAL_DATA_FILE=/app/state/data.json
+ENV PORTAL_SETTINGS_BACKUP_FILE=/app/state/app-settings.backup.json
+ENV PORTAL_SNAPSHOT_DIR=/app/state/data-backups
 
 USER hockey
+
+EXPOSE 3000
 
 CMD ["node", "server.js"]
