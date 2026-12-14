@@ -115,3 +115,17 @@ announcements and scheduled operations.
 This export is independent of the local PI4Hockey
 production applications and databases.
 
+
+## December 14, 2026 Update
+
+Manual released-roster management is now available.
+
+Administrators can swap selected players between teams,
+add waitlisted players directly to White or Dark, and
+replace roster players without automatically rebalancing
+the remaining roster.
+
+The existing Render and Neon deployment configuration
+and seven environment variables remain unchanged.
+
+See CHANGELOG.md for release details.

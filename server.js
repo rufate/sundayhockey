@@ -12369,8 +12369,96 @@ registerPortalRoute('post', '/api/admin/rebalance-roster', async (req, res) => {
         return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    return res.status(409).json({
-        error: 'Released roster team assignments are protected. Rebalancing is disabled.'
+    const { mode, whitePlayerId, darkPlayerId } = req.body || {};
+
+    if (mode !== 'swap') {
+        return res.status(409).json({
+            error: 'Automatic roster rebalancing is disabled.'
+        });
+    }
+
+    if (!getEffectiveRosterReleasedState()) {
+        return res.status(409).json({
+            error: 'Roster must be released before swapping players.'
+        });
+    }
+
+    if (!whitePlayerId || !darkPlayerId ||
+        String(whitePlayerId) === String(darkPlayerId)) {
+        return res.status(400).json({
+            error: 'Select one White player and one Dark player.'
+        });
+    }
+
+    let result;
+
+    try {
+        await runProtectedMutation(
+            'manual-released-roster-swap',
+            req,
+            async () => {
+                if (!getEffectiveRosterReleasedState()) {
+                    throw new Error('Roster is no longer released.');
+                }
+
+                const white = players.find(
+                    p => String(p.id) === String(whitePlayerId)
+                );
+
+                const dark = players.find(
+                    p => String(p.id) === String(darkPlayerId)
+                );
+
+                if (!white || !dark ||
+                    white.team !== 'White' ||
+                    dark.team !== 'Dark') {
+                    throw new Error(
+                        'Player assignments have changed. Refresh and try again.'
+                    );
+                }
+
+                if (!!white.isGoalie !== !!dark.isGoalie) {
+                    throw new Error(
+                        'Swap must be skater-for-skater or goalie-for-goalie.'
+                    );
+                }
+
+                // Change only the two explicitly selected players.
+                white.team = 'Dark';
+                dark.team = 'White';
+
+                syncCurrentWeekTeamsFromPlayers();
+
+                const whiteMetrics = summarizeTeamMetrics(
+                    currentWeekData.whiteTeam
+                );
+
+                const darkMetrics = summarizeTeamMetrics(
+                    currentWeekData.darkTeam
+                );
+
+                result = {
+                    whiteRating: whiteMetrics.averageFinalRating,
+                    darkRating: darkMetrics.averageFinalRating
+                };
+            },
+            {
+                whitePlayerId,
+                darkPlayerId,
+                rebalanced: false
+            }
+        );
+    } catch (err) {
+        console.error('Manual roster swap failed:', err);
+        return res.status(409).json({
+            error: 'Manual swap could not be completed safely. Refresh and try again.'
+        });
+    }
+
+    return res.json({
+        success: true,
+        rebalanced: false,
+        ...result
     });
 });
 

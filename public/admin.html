@@ -6462,9 +6462,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 
 <style>
 /* RELEASED ROSTER ADMIN SIMPLIFICATION */
-#lateRosterAdminPanel,
-#releasedRosterSwapPanel,
-#teamRebalanceBox {
+#lateRosterAdminPanel {
     display: none !important;
 }
 </style>
@@ -7141,7 +7139,7 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
                 Click "Release Roster Now" to generate teams and make them visible to all players instantly.
             </div>
 <div class="team-rebalance-box" id="teamRebalanceBox" style="display:none;">
-<h4>⚖️ Manual Team Rebalance</h4>
+<h4>🔄 Manual Team Swap</h4>
 <div class="team-rebalance-grid">
 <div>
 <label for="rebalanceWhiteSelect">White player</label>
@@ -7151,10 +7149,10 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator {
 <label for="rebalanceDarkSelect">Dark player</label>
 <select id="rebalanceDarkSelect"><option value="">Select Dark player</option></select>
 </div>
-<button class="control-btn" onclick="swapSelectedRosterPlayers()" style="background:#4a90e2;">Swap Players</button>
-<button class="control-btn" onclick="autoRebalanceRoster()" style="background:#6f42c1;">Auto Rebalance</button>
+<button class="control-btn" onclick="swapSelectedRosterPlayers()" style="background:#4a90e2;">Swap Players — No Rebalance</button>
+
 </div>
-<div class="team-rebalance-note">Auto Rebalance builds the fairest teams possible. Manual swap lets you rebalance as needed.</div>
+<div class="team-rebalance-note">Only the two selected players change teams. All other assignments remain unchanged.</div>
 </div>
 <div class="roster-text-export-box" id="rosterTextExportBox">
 <h4>📱 Mass Text Signup Players</h4>
@@ -7211,8 +7209,8 @@ Custom Group Message
 </div>
 
 <div class="waitlist-to-roster-panel" id="releasedRosterSwapPanel">
-<h3>🔄 Swap Released Roster Player with Waitlist</h3>
-<p>Replace one released-roster player with one waitlist player. The incoming player takes the outgoing player’s exact White/Dark team slot. No team rebalancing is performed.</p>
+<h3>🔄 Released Roster — Waitlist Management</h3>
+<p>Replace one released-roster player with one waitlist player. The incoming player takes the outgoing player’s exact White/Dark team slot. The outgoing player is removed, not waitlisted. No team rebalancing is performed.</p>
 <div class="waitlist-to-roster-grid">
 <div>
 <label style="display:block; color:#d9ecff; font-weight:700; margin-bottom:6px;">Roster player to replace</label>
@@ -10613,6 +10611,7 @@ ${portalLink}
                 return;
             }
             try {
+                if (!confirm('Swap the two selected players? All other team assignments will remain unchanged.')) return;
                 const data = await postRosterRebalance({ mode: 'swap', whitePlayerId, darkPlayerId });
                 alert(`✅ Teams updated.\nWhite Avg: ${data.whiteRating} | Dark Avg: ${data.darkRating}`);
             } catch (err) {
@@ -11979,7 +11978,7 @@ function todayDateInputValue(){
             }
             const outgoingName = `${outgoing.firstName} ${outgoing.lastName}`;
             const incomingName = `${incoming.firstName} ${incoming.lastName}`;
-            if (!confirm(`Swap ${outgoingName} (Team ${outgoing.team}) with ${incomingName}?\n\n${incomingName} will take the exact Team ${outgoing.team} slot. ${outgoingName} will move to the waitlist. Teams will NOT be rebalanced.`)) return;
+            if (!confirm(`Swap ${outgoingName} (Team ${outgoing.team}) with ${incomingName}?\n\n${incomingName} will take the exact Team ${outgoing.team} slot. ${outgoingName} will be removed from the roster and will NOT return to the waitlist. Teams will NOT be rebalanced.`)) return;
 
             try {
                 const res = await fetch(`${API_URL}/api/admin/swap-released-roster-waitlist`, {
@@ -11989,7 +11988,7 @@ function todayDateInputValue(){
                 });
                 const data = await res.json().catch(() => ({}));
                 if (!res.ok || data.success === false) throw new Error(data.error || 'Swap failed');
-                alert(`✅ Swap complete.\n\n${incomingName} is now on Team ${data.team}.\n${outgoingName} moved to the waitlist.\nNo rebalancing was performed.`);
+                alert(`✅ Swap complete.\n\n${incomingName} is now on Team ${data.team}.\n${outgoingName} was removed from the roster.\nNo rebalancing was performed.`);
                 await loadData();
                 await loadReleasedRosterPreview();
             } catch (err) {
